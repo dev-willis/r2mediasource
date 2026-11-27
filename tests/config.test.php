@@ -1,0 +1,73 @@
+<?php
+/**
+ * Database-free checks: class map registration, property definitions, lexicon
+ * coverage and SourceConfig validation.
+ *
+ * Usage (inside DDEV): php tests/config.test.php
+ */
+error_reporting(E_ALL);
+set_error_handler(function ($no, $str, $file, $line) { throw new ErrorException($str, 0, $no, $file, $line); });
+$repo = dirname(__DIR__) . '/'; $core = $repo . 'core/';
+require $core . 'vendor/autoload.php';
+$fail = 0;
+
+$ok = function (bool $c, string $m) use (&$fail) { echo ($c ? 'PASS ' : 'FAIL ') . $m . "\n"; if (!$c) $fail++; };
+
+$xpdo = new xPDO\xPDO('mysql:host=localhost;dbname=x;charset=utf8mb4', '', '');
+$xpdo->addPackage('MODX\\Revolution', $core . 'src/', null, 'MODX\\');
+$xpdo->addPackage('MODX\\Revolution\\Sources', $core . 'src/', null, 'MODX\\');
+$modx = $xpdo; $namespace = ['path' => $repo . 'core/components/r2mediasource/'];
+require $namespace['path'] . 'bootstrap.php';
+
+$cls = R2MediaSource\Sources\R2MediaSource::class;
+$desc = $xpdo->getDescendants(MODX\Revolution\Sources\modMediaSource::class);
+$ok(in_array($cls, $desc, true), 'class is a modMediaSource descendant (type list)');
+$ok(in_array(MODX\Revolution\Sources\modS3MediaSource::class, $desc, true), 'core types still listed');
+$obj = $xpdo->newObject($cls);
+$ok($obj instanceof $cls, 'newObject() builds it via class_key');
+$ok($obj instanceof R2MediaSource\Sources\mysql\R2MediaSource, 'platform map class used');
+$props = $obj->getDefaultProperties();
+foreach ($props as $k => $p) { if ($p['name'] !== $k || !isset($p['type'], $p['lexicon'])) $ok(false, "property $k shape"); }
+$ok($props['secret_access_key']['type'] === 'password' && $props['access_key_id']['type'] === 'password', 'keys are password fields');
+
+// Lexicon: every key referenced exists
+$_lang = []; include $namespace['path'] . 'lexicon/en/source.inc.php';
+$refs = [];
+foreach ($props as $p) { if ($p['lexicon'] === 'r2mediasource:source') $refs[] = $p['desc']; foreach ((array)($p['options'] ?: []) as $o) $refs[] = $o['name']; }
+foreach (glob($repo . 'core/components/r2mediasource/src/{,*/}*.php', GLOB_BRACE) as $f) { preg_match_all("/'(r2mediasource\.[a-z_.]*[a-z_])'/", file_get_contents($f), $m); $refs = array_merge($refs, $m[1]); }
+$missing = array_diff(array_unique($refs), array_keys($_lang));
+$ok(!$missing, 'all lexicon keys defined' . ($missing ? ': ' . implode(',', $missing) : ''));
+
+use R2MediaSource\Config\{SourceConfig as C, InvalidConfigException as E, Jurisdiction as J};
+$good = ['account_id' => str_repeat('a1', 16), 'bucket' => 'my-bucket', 'public_url' => 'https://Media.Example.com', 'prefix' => '/site//uploads'];
+$c = C::fromProperties($good);
+$ok($c->publicUrl === 'https://media.example.com/', 'public url normalized: ' . $c->publicUrl);
+$ok($c->prefix === 'site/uploads/', 'prefix normalized: ' . $c->prefix);
+$ok($c->endpoint() === 'https://' . str_repeat('a1', 16) . '.r2.cloudflarestorage.com', 'default endpoint');
+$ok(C::fromProperties(['jurisdiction' => 'eu'] + $good)->endpoint() === 'https://' . str_repeat('a1', 16) . '.eu.r2.cloudflarestorage.com', 'eu endpoint');
+$ok($c->multipartThresholdBytes === 50 * 1048576 && $c->listingCacheTtl === 60, 'numeric defaults');
+$ok(C::fromProperties(['image_transform' => 'false'] + $good)->imageTransform === false, "'false' string is false");
+$ok(C::fromProperties($good + ['attachment_extensions' => ' .HTML, svg,,bad ext,js'])->attachmentExtensions === ['html', 'svg', 'js'], 'extension list cleaned');
+$ok(C::fromProperties(['public_url' => 'https://cdn.example.com/a/b'] + $good)->publicUrl === 'https://cdn.example.com/a/b/', 'url with path');
+
+$bad = [
+  'account_id' => ['', 'xyz', str_repeat('g', 32), str_repeat('a', 33)],
+  'bucket' => ['ab', 'My-Bucket', '-abc', 'abc-', 'a_b_c', str_repeat('a', 64)],
+  'prefix' => ['../x', 'a/../b', 'a/./b', 'a\\b', "a\0b", "a\nb", 'a /b', 'a/ b', str_repeat('a', 513), "\xff\xfe"],
+  'public_url' => ['', 'http://media.example.com', 'https://', 'https://user:pw@media.example.com', 'https://media.example.com/?x=1',
+                   'https://media.example.com/#f', 'javascript:alert(1)', '//media.example.com', 'https://media.example.com/a/../b',
+                   "https://media.example.com/\nx", 'https://localhost/', 'https://exa mple.com/', 'https://media.example.com\\@evil.com/'],
+  'jurisdiction' => ['us', ''],
+  'listing_cache_ttl' => ['-1', '3601', '1.5', 'abc'],
+  'multipart_threshold' => ['4', '0', 'x'],
+  'max_rename_objects' => ['0', '-5'],
+];
+foreach ($bad as $field => $values) foreach ($values as $v) {
+  try { C::fromProperties([$field => $v] + $good); $ok(false, "rejects $field=" . json_encode($v)); }
+  catch (E $e) { if (!isset($e->errors[$field]) || count($e->errors) !== 1) $ok(false, "error keyed to $field for " . json_encode($v)); }
+}
+$ok(true, 'bad inputs rejected (' . array_sum(array_map('count', $bad)) . ' cases)');
+try { C::fromProperties(['secret_access_key' => 'SuperSecret']); } catch (E $e) { $ok(!str_contains($e->getMessage(), 'SuperSecret'), 'exception message carries no values'); }
+$t = C::fromProperties(['account_id' => ' ' . str_repeat('AB', 16) . "\n", 'bucket' => " my-bucket \n", 'prefix' => ' a/b '] + $good);
+$ok($t->accountId === str_repeat('ab', 16) && $t->bucket === 'my-bucket' && $t->prefix === 'a/b/', 'outer whitespace trimmed, account id lower-cased');
+echo $fail ? "\n$fail FAILED\n" : "\nALL PASSED\n"; exit($fail ? 1 : 0);

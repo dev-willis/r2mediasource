@@ -1,0 +1,10 @@
+Changelog for R2MediaSource
+
+R2MediaSource 0.1.0-dev
+====================================
+- "Cloudflare R2" media source type, registered through the namespace
+  bootstrap and class map
+- Media source properties for the account, jurisdiction, bucket, prefix,
+  public URL and API token, validated and normalized before use
+- Install refuses sites without PHP 8.1, MODX 3, the core AWS SDK and
+  Flysystem S3 adapter, or the sodium, fileinfo, mbstring and curl extensions

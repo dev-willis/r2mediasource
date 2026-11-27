@@ -1,0 +1,28 @@
+# MODX is not tracked: scripts/setup-local.sh lays a local install around the
+# component. Only the component and the build tooling are tracked.
+
+# --- MODX core (outside the web root locally) ---
+/core/*
+!/core/components/
+/core/components/*
+!/core/components/r2mediasource/
+
+# --- Web root ---
+/www/
+
+# --- Build ---
+/_build/build.config.php
+/_packages/
+*.transport.zip
+
+# --- Local secrets ---
+.env
+.dev-login.txt
+
+# Editors / OS
+.idea/
+.vscode/
+*.swp
+.DS_Store
+Thumbs.db
+/.pkgtest/

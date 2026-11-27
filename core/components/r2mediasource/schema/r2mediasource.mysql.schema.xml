@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+    No tables of its own: R2MediaSource rows live in modx_media_sources like the
+    core source types. This schema only registers the class as a descendant of
+    modMediaSource, which is how the manager discovers media source types.
+-->
+<model package="R2MediaSource\Sources" baseClass="xPDO\Om\xPDOObject" platform="mysql" defaultEngine="InnoDB" version="3.0">
+    <object class="R2MediaSource" extends="MODX\Revolution\Sources\modMediaSource" />
+</model>
