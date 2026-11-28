@@ -28,15 +28,23 @@ $ok($obj instanceof $cls, 'newObject() builds it via class_key');
 $ok($obj instanceof R2MediaSource\Sources\mysql\R2MediaSource, 'platform map class used');
 $props = $obj->getDefaultProperties();
 foreach ($props as $k => $p) { if ($p['name'] !== $k || !isset($p['type'], $p['lexicon'])) $ok(false, "property $k shape"); }
-$ok($props['secret_access_key']['type'] === 'password' && $props['access_key_id']['type'] === 'password', 'keys are password fields');
+$ok(!isset($props['access_key_id']) && !isset($props['secret_access_key']), 'API token is not a media source property (it is a system setting)');
+$settings = require $repo . '_build/data/settings.php';
+$ok(array_keys($settings) === [R2MediaSource\Client\CredentialResolver::SETTING_ACCESS_KEY_ID, R2MediaSource\Client\CredentialResolver::SETTING_SECRET_ACCESS_KEY], 'packaged settings match the keys the resolver reads');
+$ok(array_unique(array_column($settings, 'xtype')) === ['text-password'], 'token settings are password fields');
 
 // Lexicon: every key referenced exists
 $_lang = []; include $namespace['path'] . 'lexicon/en/source.inc.php';
 $refs = [];
 foreach ($props as $p) { if ($p['lexicon'] === 'r2mediasource:source') $refs[] = $p['desc']; foreach ((array)($p['options'] ?: []) as $o) $refs[] = $o['name']; }
 foreach (glob($repo . 'core/components/r2mediasource/src/{,*/}*.php', GLOB_BRACE) as $f) { preg_match_all("/'(r2mediasource\.[a-z_.]*[a-z_])'/", file_get_contents($f), $m); $refs = array_merge($refs, $m[1]); }
-$missing = array_diff(array_unique($refs), array_keys($_lang));
+$missing = array_diff(array_unique($refs), array_keys($_lang), array_keys($settings)); // setting keys are not lexicon keys
 $ok(!$missing, 'all lexicon keys defined' . ($missing ? ': ' . implode(',', $missing) : ''));
+$_lang = []; include $namespace['path'] . 'lexicon/en/setting.inc.php';
+$need = [];
+foreach ($settings as $key => $def) { array_push($need, "setting_{$key}", "setting_{$key}_desc", "area_{$def['area']}"); }
+$missing = array_diff(array_unique($need), array_keys($_lang));
+$ok(!$missing, 'setting names, descriptions and area translated' . ($missing ? ': ' . implode(',', $missing) : ''));
 
 use R2MediaSource\Config\{SourceConfig as C, InvalidConfigException as E, Jurisdiction as J};
 $good = ['account_id' => str_repeat('a1', 16), 'bucket' => 'my-bucket', 'public_url' => 'https://Media.Example.com', 'prefix' => '/site//uploads'];

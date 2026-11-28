@@ -1,7 +1,7 @@
 <?php
 /**
  * Refuses to install on a site that cannot run R2MediaSource, before any file
- * is copied. The S3 client and Flysystem adapter come from MODX core's own
+ * is copied. The S3 client and Flysystem come from MODX core's own
  * vendor directory, so they are checked for rather than shipped.
  *
  * @var \xPDO\Transport\xPDOTransport $transport
@@ -35,7 +35,8 @@ if ((int)($version['version'] ?? 0) < 3) {
 
 foreach ([
     \Aws\S3\S3Client::class => 'the AWS SDK for PHP (aws/aws-sdk-php)',
-    \League\Flysystem\AwsS3V3\AwsS3V3Adapter::class => 'the Flysystem S3 adapter (league/flysystem-aws-s3-v3)',
+    \League\Flysystem\Filesystem::class => 'Flysystem (league/flysystem)',
+    \League\MimeTypeDetection\ExtensionMimeTypeDetector::class => 'MIME type detection (league/mime-type-detection)',
 ] as $class => $label) {
     if (!class_exists($class)) {
         $problems[] = "MODX core does not include {$label}.";

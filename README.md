@@ -5,11 +5,11 @@ buckets served from a custom domain. Private buckets (presigned URLs) are
 planned for a later release.
 
 Requires MODX 3.0+ and PHP 8.1+ with the sodium, fileinfo, mbstring and curl
-extensions. It uses the AWS SDK and Flysystem S3 adapter that ship with MODX
+extensions. It uses the AWS SDK and Flysystem that ship with MODX
 core, so the package contains no `vendor/` directory.
 
-> **Status: 0.1.0-dev.** The media source type can be created and configured.
-> Browsing, uploads and file operations are not implemented yet.
+> **Status: 0.2.0-dev.** Read-only: browsing, previews, viewing and downloading
+> work; uploads and other changes are refused until the next milestone.
 
 ## Why not the core S3 media source?
 
@@ -24,7 +24,16 @@ but it is a poor fit:
   already returned size and date.
 - Uploads load the whole file into memory.
 
-`R2MediaSource` extends `modMediaSource` directly and avoids all of these.
+`R2MediaSource` extends `modMediaSource` directly and uses its own Flysystem
+adapter (`src/Flysystem/R2Adapter.php`), because core processors call the
+Flysystem API directly as well as the media source methods.
+
+| | Requests |
+|---|---|
+| Page that outputs R2 image/file TVs | none (no S3 client is even built) |
+| Open a folder (tree or grid) | 1 `ListObjectsV2` per 1000 entries |
+| View or download a file | 1 `HEAD` + 1 `GET` |
+| Any ACL call | never |
 
 ## Layout
 
@@ -34,12 +43,16 @@ _build/
   build.transport.php       builds the transport package into _packages/
   dev.install.php           wires this repo into a local MODX site
   schema.generate.php       regenerates the class map from the schema
-  validators/               install-time requirement checks
+  data/settings.php         the namespace's system settings (API token)
+  validators/ resolvers/    install-time requirement checks, uninstall cleanup
 core/components/r2mediasource/
   bootstrap.php             autoloader + class map, runs on every request
   schema/                   registers R2MediaSource as a modMediaSource type
   src/Config/               validated, immutable source configuration
+  src/Client/               API token lookup, S3 client factory
+  src/Flysystem/            R2 adapter (no ACLs, listing-based metadata)
   src/Sources/              the media source class and its xPDO map
+  src/Support/              path checks, error descriptions
   lexicon/ docs/
 ```
 
@@ -63,14 +76,19 @@ ddev exec php _build/schema.generate.php        # after editing the schema
 ```sh
 ddev exec php tests/config.test.php     # no database: class map, properties, validation
 ddev exec php tests/manager.test.php    # dev site: manager processors, error log
+ddev exec php tests/browse.test.php     # browsing against an in-process fake R2 (tests/lib/FakeR2.php)
 ```
+
+`tests/live.test.php <source id> [folder]` runs read-only checks against a real
+bucket through a media source configured on the dev site. Put its token in
+`core/config/r2mediasource.config.php` (gitignored) rather than the database.
 
 `tests/package.test.php` installs and uninstalls the built package through
 Package Management. Run it only against a disposable MODX site, never the dev
 site, whose `core/components/r2mediasource` is this repository:
 
 ```sh
-for phase in install installed uninstall uninstalled; do
+for phase in install installed reinstall uninstall uninstalled; do
   ddev exec php tests/package.test.php /var/www/html/.pkgtest/core $phase
 done
 ```
@@ -84,9 +102,27 @@ database.)
 - Media source settings are validated before use: the account ID, bucket name,
   prefix (no `.`/`..` segments, backslashes or control characters) and public
   URL (https only, no credentials, query string or fragment).
-- Configuration errors are logged with field names only, never values.
-- Planned: credentials encrypted at rest and never returned to the manager;
-  risky file types served as attachments; server-side MIME detection.
+- Configuration errors are logged with field names only, never values. R2
+  errors are logged as operation, code, HTTP status and request ID.
+- Paths are checked before any request (`src/Support/PathGuard.php`); the
+  configured prefix cannot be escaped.
+- Names that core manager templates cannot display safely are hidden: core
+  puts file names into HTML and into single-quoted JavaScript (`onclick`)
+  with incomplete escaping, and R2 keys can be written by other tools.
+- The API token is read from `core/config/r2mediasource.config.php` (by media
+  source ID), then the `R2_ACCESS_KEY_ID`/`R2_SECRET_ACCESS_KEY` environment
+  variables, then the `r2mediasource.access_key_id` and
+  `r2mediasource.secret_access_key` system settings. The config file and
+  environment keep it out of the database.
+- **Settings are not secret in MODX, by design here.** Core sends every
+  system setting to every logged-in manager user's browser (`MODx.config`),
+  and `[[++key]]` prints any setting on the front end. Manager users can read
+  the token; it is stored in plain text. Limit the token to this site's
+  bucket so it grants nothing beyond it.
+- The settings are kept on upgrade and removed on uninstall (an uninstall
+  resolver also removes them when core would restore them after a reinstall).
+- Planned: risky file types served as attachments; server-side MIME
+  detection.
 
 ## License
 

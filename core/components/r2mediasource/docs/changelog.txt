@@ -1,5 +1,29 @@
 Changelog for R2MediaSource
 
+R2MediaSource 0.2.0-dev
+====================================
+- Read-only browsing: folder tree, file browser grid, image previews from
+  the public URL, viewing and downloading files (up to 16 MB in the manager)
+- Own Flysystem adapter for R2: never sends or reads object ACLs, lists with
+  ListObjectsV2, takes sizes and dates from the listing instead of one
+  request per file, and makes at most one HEAD request per file per request
+- The S3 client is built only when the bucket is first used, so pages that
+  only output TV image/file URLs make no requests and load no SDK
+- R2 API token read from core/config/r2mediasource.config.php, the
+  R2_ACCESS_KEY_ID/R2_SECRET_ACCESS_KEY environment variables or the
+  r2mediasource.access_key_id/secret_access_key system settings, in that
+  order. The settings are installed empty, kept on upgrade and removed on
+  uninstall
+- If the requirements check fails, nothing else in the package installs
+- Paths with ".." segments, backslashes or control characters are refused
+  before any request; nothing outside the configured prefix is reachable
+- Files whose names the manager cannot display safely (' " < > ` \ or
+  control characters) are hidden from listings, as core manager templates
+  would allow script injection through them
+- R2 errors are logged as operation, error code, HTTP status and request ID,
+  without request URLs or credentials
+- Every write operation is refused, in the media source and in the adapter
+
 R2MediaSource 0.1.0-dev
 ====================================
 - "Cloudflare R2" media source type, registered through the namespace

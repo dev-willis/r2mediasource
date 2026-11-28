@@ -5,11 +5,14 @@
  *
  *  - namespace "r2mediasource" -> this repo's core dir, so bootstrap.php
  *    registers the media source type on every request
+ *  - the namespace's system settings, created empty if missing (existing
+ *    values are kept)
  *
  * Usage: php _build/dev.install.php
  */
 
 use MODX\Revolution\modNamespace;
+use MODX\Revolution\modSystemSetting;
 use MODX\Revolution\modX;
 use MODX\Revolution\Sources\modMediaSource;
 
@@ -41,6 +44,19 @@ $ns->fromArray([
 ], '', true, true);
 $ns->save();
 $modx->log(modX::LOG_LEVEL_INFO, "Namespace path: {$corePath}");
+
+/* System settings */
+foreach (require __DIR__ . '/data/settings.php' as $key => $def) {
+    $setting = $modx->getObject(modSystemSetting::class, $key);
+    if (!$setting) {
+        $setting = $modx->newObject(modSystemSetting::class);
+        $setting->set('key', $key);
+        $setting->set('value', '');
+        $modx->log(modX::LOG_LEVEL_INFO, "Created setting {$key}");
+    }
+    $setting->fromArray(['xtype' => $def['xtype'], 'namespace' => 'r2mediasource', 'area' => $def['area']]);
+    $setting->save();
+}
 
 $modx->cacheManager->refresh();
 

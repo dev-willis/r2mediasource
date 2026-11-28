@@ -8,6 +8,7 @@
  */
 
 use MODX\Revolution\modNamespace;
+use MODX\Revolution\modSystemSetting;
 use MODX\Revolution\modX;
 use MODX\Revolution\Transport\modPackageBuilder;
 use xPDO\Transport\xPDOTransport;
@@ -22,7 +23,7 @@ set_time_limit(0);
 
 const PKG_NAME = 'R2MediaSource';
 const PKG_NAME_LOWER = 'r2mediasource';
-const PKG_VERSION = '0.1.0';
+const PKG_VERSION = '0.2.0';
 const PKG_RELEASE = 'dev';
 
 $root = dirname(__DIR__) . '/';
@@ -30,6 +31,7 @@ $sources = [
     'root' => $root,
     'build' => $root . '_build/',
     'validators' => $root . '_build/validators/',
+    'resolvers' => $root . '_build/resolvers/',
     'source_core' => $root . 'core/components/' . PKG_NAME_LOWER,
     'docs' => $root . 'core/components/' . PKG_NAME_LOWER . '/docs/',
 ];
@@ -53,7 +55,8 @@ $builder->createPackage(PKG_NAME_LOWER, PKG_VERSION, PKG_RELEASE);
  * One vehicle carries the namespace, the requirements validator and the files.
  * Validators run before the vehicle installs, and resolvers only after it
  * installed, so on an unsupported site neither the namespace (whose bootstrap
- * would run on every request) nor the files are installed.
+ * would run on every request) nor the files are installed. ABORT_INSTALL_ON_
+ * VEHICLE_FAIL stops the later vehicles (the settings) from installing too.
  */
 /** @var modNamespace $namespace */
 $namespace = $modx->newObject(modNamespace::class);
@@ -70,6 +73,7 @@ $vehicle = $builder->createVehicle($namespace, [
     xPDOTransport::UPDATE_OBJECT => true,
     xPDOTransport::RESOLVE_FILES => true,
     xPDOTransport::RESOLVE_PHP => true,
+    xPDOTransport::ABORT_INSTALL_ON_VEHICLE_FAIL => true,
 ]);
 $vehicle->validate('php', [
     'source' => $sources['validators'] . 'validate.requirements.php',
@@ -78,8 +82,35 @@ $vehicle->resolve('file', [
     'source' => $sources['source_core'],
     'target' => "return MODX_CORE_PATH . 'components/';",
 ]);
+// Uninstalled last, so it runs after every other vehicle is removed.
+$vehicle->resolve('php', [
+    'source' => $sources['resolvers'] . 'resolve.uninstall.php',
+]);
 $builder->putVehicle($vehicle);
-$modx->log(modX::LOG_LEVEL_INFO, 'Packaged namespace, validator and core files.');
+$modx->log(modX::LOG_LEVEL_INFO, 'Packaged namespace, validator, core files and uninstall resolver.');
+
+/*
+ * System settings (the API token). Installed empty; UPDATE_OBJECT false keeps
+ * the values entered on the site when the package is upgraded or reinstalled.
+ * Uninstalling removes them, token included.
+ */
+foreach (require $sources['build'] . 'data/settings.php' as $key => $def) {
+    /** @var modSystemSetting $setting */
+    $setting = $modx->newObject(modSystemSetting::class);
+    $setting->fromArray([
+        'key' => $key,
+        'value' => '',
+        'xtype' => $def['xtype'],
+        'namespace' => PKG_NAME_LOWER,
+        'area' => $def['area'],
+    ], '', true, true);
+    $builder->putVehicle($builder->createVehicle($setting, [
+        xPDOTransport::UNIQUE_KEY => 'key',
+        xPDOTransport::PRESERVE_KEYS => true,
+        xPDOTransport::UPDATE_OBJECT => false,
+    ]));
+}
+$modx->log(modX::LOG_LEVEL_INFO, 'Packaged system settings.');
 
 $builder->setPackageAttributes([
     'license' => file_get_contents($sources['docs'] . 'license.txt'),

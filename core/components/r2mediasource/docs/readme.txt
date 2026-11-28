@@ -1,14 +1,14 @@
 --------------------
 R2MediaSource
 --------------------
-Version: 0.1.0-dev
+Version: 0.2.0-dev
 Requires: MODX 3.0+, PHP 8.1+ (sodium, fileinfo, mbstring, curl)
 
 Adds Cloudflare R2 as a media source type for public buckets served from a
 custom domain.
 
-This is a development build: the media source type can be created and
-configured, but buckets cannot be browsed yet.
+This is a development build: buckets can be browsed, previewed, viewed and
+downloaded, but nothing can be uploaded, changed or deleted yet.
 
 Setup
   1. In the Cloudflare dashboard, connect a custom domain to the bucket
@@ -17,7 +17,31 @@ Setup
   2. Create an R2 API token with "Object Read & Write" permission, limited to
      this bucket only. Note the Access Key ID and Secret Access Key.
   3. In MODX, go to Media > Media Sources > Create, choose "Cloudflare R2" and
-     fill in the account ID, bucket, public URL and the token's keys.
+     fill in the account ID, bucket and public URL.
+  4. Enter the token's keys in System Settings, namespace "r2mediasource"
+     (or in the config file, see below).
 
-Uses the AWS SDK and Flysystem S3 adapter bundled with MODX core; it does not
+API token
+  The token is read from the first of these that has one:
+    1. core/config/r2mediasource.config.php, keyed by media source ID:
+         <?php return [2 => ['access_key_id' => '...', 'secret_access_key' => '...']];
+    2. the R2_ACCESS_KEY_ID and R2_SECRET_ACCESS_KEY environment variables
+    3. the system settings r2mediasource.access_key_id and
+       r2mediasource.secret_access_key (a context setting with the same key
+       overrides them for that context)
+  The key ID and secret always come from the same place. The settings are
+  shared by all R2 media sources; use the config file to give a source its
+  own token.
+
+  Note: MODX does not keep settings secret. Every logged-in manager user can
+  read them, and [[++setting]] tags print them on the front end. Create the
+  token with access to this site's bucket only.
+
+Limits
+  - Folders show at most 5000 entries.
+  - Files over 16 MB cannot be viewed or downloaded through the manager;
+    open them from their public URL instead.
+  - Names containing ' " < > ` \ or control characters are not listed.
+
+Uses the AWS SDK and Flysystem bundled with MODX core; it does not
 ship its own copies.

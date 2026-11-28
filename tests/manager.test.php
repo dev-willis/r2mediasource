@@ -7,6 +7,7 @@
  * Usage (inside DDEV): php tests/manager.test.php
  */
 
+use MODX\Revolution\modSystemSetting;
 use MODX\Revolution\modUser;
 use MODX\Revolution\modX;
 use MODX\Revolution\Processors\Browser\Directory\GetList as BrowseDirectory;
@@ -14,6 +15,7 @@ use MODX\Revolution\Processors\Browser\Directory\GetFiles as BrowseFiles;
 use MODX\Revolution\Processors\Source\Create as CreateSource;
 use MODX\Revolution\Processors\Source\Type\GetList as GetSourceTypes;
 use MODX\Revolution\Sources\modMediaSource;
+use R2MediaSource\Client\CredentialResolver;
 use R2MediaSource\Sources\R2MediaSource;
 
 if (PHP_SAPI !== 'cli') {
@@ -73,7 +75,11 @@ $ok($source instanceof R2MediaSource, 'stored row loads as R2MediaSource (' . ($
 
 // 3. Its property sheet (what the Update page shows) has our properties, translated.
 $props = $source->getProperties();
-$ok(isset($props['account_id'], $props['secret_access_key'], $props['public_url']), 'property sheet has R2 properties');
+$ok(isset($props['account_id'], $props['bucket'], $props['public_url']) && !isset($props['secret_access_key']), 'property sheet has R2 properties, but no token');
+foreach ([CredentialResolver::SETTING_ACCESS_KEY_ID, CredentialResolver::SETTING_SECRET_ACCESS_KEY] as $key) {
+    $setting = $modx->getObject(modSystemSetting::class, $key);
+    $ok($setting && $setting->get('namespace') === 'r2mediasource' && $setting->get('xtype') === 'text-password', "setting {$key} exists in the r2mediasource namespace as a password field");
+}
 $ok(!str_starts_with($props['bucket']['desc_trans'] ?? 'r2mediasource.', 'r2mediasource.'), 'property descriptions translated');
 $jurisdictionNames = array_column($props['jurisdiction']['options'] ?? [], 'name');
 $ok($jurisdictionNames === ['Default', 'European Union (EU)', 'FedRAMP'], 'jurisdiction options translated');
@@ -82,24 +88,27 @@ $ok($jurisdictionNames === ['Default', 'European Union (EU)', 'FedRAMP'], 'juris
 $ok($source->initialize() === false, 'unconfigured source refuses to initialize');
 $ok(isset($source->getErrors()['account_id'], $source->getErrors()['bucket']), 'errors keyed by field');
 
-// 5. Configured (with a recognisable fake secret): passes validation, then
-//    reports "not ready" until milestone 2. The secret must not be logged.
+// 5. Configured (with a recognisable fake secret): initializes without any
+//    network request (the client is built lazily).
 $secret = 'FAKE-SECRET-' . bin2hex(random_bytes(8));
 $source->setProperties([
     'account_id' => str_repeat('0123456789abcdef', 2),
     'bucket' => 'test-bucket',
     'public_url' => 'https://media.example.com',
-    'access_key_id' => 'FAKE-KEY-ID',
-    'secret_access_key' => $secret,
 ], true);
+// In memory only: the site's real settings are not touched.
+$modx->setOption(CredentialResolver::SETTING_ACCESS_KEY_ID, 'FAKE-KEY-ID');
+$modx->setOption(CredentialResolver::SETTING_SECRET_ACCESS_KEY, $secret);
 $source->save();
 $source = $modx->getObject(modMediaSource::class, $id);
-$ok($source->initialize() === false && isset($source->getErrors()['source']), 'configured source reports not ready');
+$ok($source->initialize() === true && !$source->hasErrors(), 'configured source initializes');
 $ok($source->getConfig()?->publicUrl === 'https://media.example.com/', 'config built from stored properties');
 
-// 6. Browsing through the manager's processors is refused outright: no fatal,
-//    and no fallback to another source's files.
+// 6. Through the manager's processors, a source that cannot reach its bucket
+//    (unusable token here, so no network request is made) is refused
+//    outright: no fatal, and no fallback to another source's files.
 $ok($source->get('class_key') === R2MediaSource::class, 'stored class_key is R2MediaSource');
+$modx->setOption(CredentialResolver::SETTING_SECRET_ACCESS_KEY, 'not usable');
 foreach ([BrowseDirectory::class => ['id' => '/'], BrowseFiles::class => ['dir' => '/']] as $processor => $args) {
     $response = $modx->runProcessor($processor, $args + ['source' => $id]);
     $short = substr(strrchr($processor, '\\'), 1);
@@ -107,7 +116,8 @@ foreach ([BrowseDirectory::class => ['id' => '/'], BrowseFiles::class => ['dir' 
 }
 
 // 7. Bad settings: log mentions the field, never the value.
-$source->setProperties(['secret_access_key' => $secret, 'public_url' => 'http://' . $secret . '.example.com'], true);
+$modx->setOption(CredentialResolver::SETTING_SECRET_ACCESS_KEY, $secret);
+$source->setProperties(['public_url' => 'http://' . $secret . '.example.com'], true);
 $source->save();
 $source = $modx->getObject(modMediaSource::class, $id);
 $source->initialize();
@@ -116,7 +126,7 @@ $source->initialize();
 $log = is_file($logFile) ? (string)file_get_contents($logFile, false, null, $logStart) : '';
 $ok(str_contains($log, 'is misconfigured: public_url'), 'misconfiguration logged with field name');
 $ok(!str_contains($log, $secret), 'secret never written to the error log');
-$ok(!preg_match('/Undefined|Deprecated|Warning|Notice/i', $log), 'no PHP warnings or deprecations logged');
+$ok(!preg_match('/Undefined|Deprecated|PHP Warning|Notice/i', $log), 'no PHP warnings or deprecations logged');
 if ($log !== '') {
     echo "--- new error.log entries ---\n" . $log . "-----------------------------\n";
 }

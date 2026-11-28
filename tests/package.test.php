@@ -11,11 +11,13 @@
  *
  *   php tests/package.test.php <site core path> install
  *   php tests/package.test.php <site core path> installed
+ *   php tests/package.test.php <site core path> reinstall
  *   php tests/package.test.php <site core path> uninstall
  *   php tests/package.test.php <site core path> uninstalled
  */
 
 use MODX\Revolution\modNamespace;
+use MODX\Revolution\modSystemSetting;
 use MODX\Revolution\modUser;
 use MODX\Revolution\modX;
 use MODX\Revolution\Processors\Source\Type\GetList as GetSourceTypes;
@@ -25,7 +27,7 @@ use MODX\Revolution\Processors\Workspace\Packages\ScanLocal;
 use MODX\Revolution\Transport\modTransportPackage;
 
 if (PHP_SAPI !== 'cli' || $argc !== 3) {
-    exit("Usage: php tests/package.test.php <site core path> install|installed|uninstall|uninstalled\n");
+    exit("Usage: php tests/package.test.php <site core path> install|installed|reinstall|uninstall|uninstalled\n");
 }
 [, $corePath, $phase] = $argv;
 $corePath = rtrim($corePath, '/') . '/';
@@ -52,7 +54,7 @@ $ok = static function (bool $cond, string $msg) use (&$fail): void {
         $fail++;
     }
 };
-$signature = 'r2mediasource-0.1.0-dev';
+$signature = 'r2mediasource-0.2.0-dev';
 $componentDir = MODX_CORE_PATH . 'components/r2mediasource/';
 $typeListed = static function () use ($modx): bool {
     $types = json_decode($modx->runProcessor(GetSourceTypes::class)->getResponse(), true);
@@ -75,6 +77,22 @@ switch ($phase) {
         $ok(is_file($componentDir . 'bootstrap.php') && is_file($componentDir . 'src/Sources/R2MediaSource.php'), 'component files installed');
         $ok(!is_dir($componentDir . '_build') && !is_dir($componentDir . 'tests'), 'no build or test files shipped');
         $ok($typeListed(), 'type listed after install (bootstrap ran)');
+        $settings = $modx->getCollection(modSystemSetting::class, ['namespace' => 'r2mediasource']);
+        $ok(count($settings) === 2, 'two r2mediasource settings installed');
+        foreach ($settings as $setting) {
+            $ok($setting->get('value') === '' && $setting->get('xtype') === 'text-password', "{$setting->get('key')} installed empty, as a password field");
+        }
+        break;
+
+    case 'reinstall':
+        // A token entered on the site must survive reinstalling or upgrading.
+        $setting = $modx->getObject(modSystemSetting::class, 'r2mediasource.access_key_id');
+        $setting->set('value', 'KEPT-ON-UPGRADE');
+        $setting->save();
+        $r = $modx->runProcessor(Install::class, ['signature' => $signature]);
+        $ok(!$r->isError(), 'package reinstalls');
+        $value = $modx->getObject(modSystemSetting::class, 'r2mediasource.access_key_id')?->get('value');
+        $ok($value === 'KEPT-ON-UPGRADE', 'setting value kept on reinstall');
         break;
 
     case 'uninstall':
@@ -87,6 +105,7 @@ switch ($phase) {
         $ok(!is_dir($componentDir), 'component files removed');
         $ok(!$modx->getObject(modTransportPackage::class, ['signature' => $signature]), 'package record removed');
         $ok(!$typeListed(), 'type no longer listed');
+        $ok($modx->getCount(modSystemSetting::class, ['namespace' => 'r2mediasource']) === 0, 'settings (and any token) removed');
         break;
 
     default:
