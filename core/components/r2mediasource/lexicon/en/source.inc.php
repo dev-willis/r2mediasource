@@ -18,7 +18,7 @@ $_lang['r2mediasource.prop.public_url_desc'] = 'The https URL the bucket is publ
 $_lang['r2mediasource.prop.image_transform_desc'] = 'Use Cloudflare Image Transformations (/cdn-cgi/image/) on the public URL for manager thumbnails, so the manager does not download full-size images. Enable only if Image Transformations is turned on for the custom domain\'s zone.';
 $_lang['r2mediasource.prop.listing_cache_ttl_desc'] = 'Seconds to cache folder listings (0 to 3600). Listings are cleared whenever a file or folder is changed through this media source. Use 0 if other tools write to the bucket and changes must show immediately.';
 $_lang['r2mediasource.prop.multipart_threshold_desc'] = 'Files larger than this many megabytes (minimum 5) are uploaded in parts.';
-$_lang['r2mediasource.prop.max_rename_objects_desc'] = 'R2 has no real folders, so renaming or moving a folder copies every file in it. Operations on folders with more files than this are refused rather than left half done.';
+$_lang['r2mediasource.prop.max_rename_objects_desc'] = 'R2 has no real folders, so renaming or moving a folder copies every file in it, and deleting one deletes every file in it. Folders with more files than this are refused before anything is changed.';
 $_lang['r2mediasource.prop.attachment_extensions_desc'] = 'Comma-separated file extensions served with "Content-Disposition: attachment", so opening them directly downloads them instead of running them in the browser. This protects against script in uploaded HTML or SVG files. Images still display normally in img tags.';
 
 // Errors
@@ -32,5 +32,10 @@ $_lang['r2mediasource.err_multipart_threshold'] = 'The multipart threshold must 
 $_lang['r2mediasource.err_max_rename_objects'] = 'The folder operation limit must be a whole number, at least 1.';
 $_lang['r2mediasource.err_credentials'] = 'No usable R2 API token: enter the Access Key ID and Secret Access Key in the r2mediasource system settings, or provide them in core/config/r2mediasource.config.php or the R2_ACCESS_KEY_ID and R2_SECRET_ACCESS_KEY environment variables.';
 $_lang['r2mediasource.err_request'] = 'The request to Cloudflare R2 failed. The MODX error log has the details.';
-$_lang['r2mediasource.err_read_only'] = 'This version of the Cloudflare R2 media source is read-only: files and folders cannot be changed yet.';
+$_lang['r2mediasource.err_name'] = 'Names cannot be empty, "." or "..", start or end with a space, or contain / \\ \' " < > ` or control characters.';
+$_lang['r2mediasource.err_too_many_objects'] = 'This folder holds more than [[+max]] files. R2 has no real folders, so this would mean changing every file one by one; nothing was changed. The limit is the media source\'s "max_rename_objects" property.';
+$_lang['r2mediasource.err_partially_moved'] = 'Everything was copied to the new location, but some originals could not be deleted, so both now exist. Delete the old folder once you have checked the new one. The MODX error log has the details.';
+$_lang['r2mediasource.err_into_itself'] = 'A folder cannot be moved into itself.';
+$_lang['r2mediasource.err_copy_too_large'] = 'Files over 5 GB cannot be renamed or moved.';
+$_lang['r2mediasource.err_visibility'] = 'R2 has no per-file visibility: access is set for the whole bucket.';
 $_lang['r2mediasource.err_too_large'] = 'This file is larger than [[+max]] MB and cannot be opened in the manager. Use "Open File" to view it from its public URL.';

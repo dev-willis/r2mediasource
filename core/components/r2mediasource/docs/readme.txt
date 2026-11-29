@@ -1,14 +1,14 @@
 --------------------
 R2MediaSource
 --------------------
-Version: 0.2.0-dev
+Version: 0.3.0-dev
 Requires: MODX 3.0+, PHP 8.1+ (sodium, fileinfo, mbstring, curl)
 
 Adds Cloudflare R2 as a media source type for public buckets served from a
 custom domain.
 
-This is a development build: buckets can be browsed, previewed, viewed and
-downloaded, but nothing can be uploaded, changed or deleted yet.
+This is a development build: browse, preview, view, download, upload,
+create folders and text files, edit, rename, move and delete.
 
 Setup
   1. In the Cloudflare dashboard, connect a custom domain to the bucket
@@ -37,8 +37,17 @@ API token
   read them, and [[++setting]] tags print them on the front end. Create the
   token with access to this site's bucket only.
 
+Folders
+  R2 has no real folders. A folder is an empty "name/" marker object plus
+  everything whose key starts with "name/". Renaming, moving or deleting a
+  folder therefore changes every file in it, one request per file (run in
+  parallel). Folders with more files than the max_rename_objects property
+  (default 1000) are refused before anything changes.
+
 Limits
   - Folders show at most 5000 entries.
+  - Files over 5 GB cannot be renamed or moved, and uploads are limited to
+    5 GB (and to the upload_maxsize system setting).
   - Files over 16 MB cannot be viewed or downloaded through the manager;
     open them from their public URL instead.
   - Names containing ' " < > ` \ or control characters are not listed.

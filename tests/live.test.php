@@ -1,8 +1,13 @@
 <?php
 /**
- * Read-only checks against a real Cloudflare R2 bucket, through an R2 media
- * source configured in the manager of the dev site. Makes only list, HEAD and
- * GET requests; never writes.
+ * Checks against a real Cloudflare R2 bucket, through an R2 media source
+ * configured in the manager of the dev site. By default read-only: list,
+ * HEAD and GET requests only.
+ *
+ * With --write it also creates a folder named r2ms-live-<random> at the
+ * source root, uploads, edits, renames, moves and deletes inside it, checks
+ * the stored headers through the public URL, and deletes the folder again.
+ * Nothing outside that folder is touched.
  *
  * Keep the token out of the database and this repository's tracked files:
  * put it in core/config/r2mediasource.config.php (gitignored), keyed by the
@@ -10,7 +15,7 @@
  *
  *     <?php return [2 => ['access_key_id' => '…', 'secret_access_key' => '…']];
  *
- * Usage (inside DDEV): php tests/live.test.php <media source id> [folder]
+ * Usage (inside DDEV): php tests/live.test.php <media source id> [folder] [--write]
  */
 
 use MODX\Revolution\modUser;
@@ -18,11 +23,13 @@ use MODX\Revolution\modX;
 use MODX\Revolution\Sources\modMediaSource;
 use R2MediaSource\Sources\R2MediaSource;
 
-if (PHP_SAPI !== 'cli' || $argc < 2) {
-    exit("Usage: php tests/live.test.php <media source id> [folder]\n");
+$args = array_values(array_filter(array_slice($argv, 1), static fn ($a) => $a !== '--write'));
+$write = in_array('--write', $argv, true);
+if (PHP_SAPI !== 'cli' || $args === []) {
+    exit("Usage: php tests/live.test.php <media source id> [folder] [--write]\n");
 }
-$sourceId = (int)$argv[1];
-$folder = $argv[2] ?? '';
+$sourceId = (int)$args[0];
+$folder = $args[1] ?? '';
 
 $root = dirname(__DIR__) . '/';
 require_once $root . 'core/config/config.inc.php';
@@ -96,6 +103,70 @@ if ($small) {
     $ok(str_contains($status, ' 200'), "public URL serves it: {$url} -> {$status}");
 } else {
     echo "SKIP no file under 1 MB in \"{$folder}/\" to read\n";
+}
+
+if ($write) {
+    $headers = static function (string $url): array {
+        $ctx = stream_context_create(['http' => ['method' => 'HEAD', 'timeout' => 10, 'ignore_errors' => true, 'header' => "Cache-Control: no-cache\r\n"]]);
+        @file_get_contents($url . '?r2ms=' . bin2hex(random_bytes(4)), false, $ctx);
+        $out = ['status' => $http_response_header[0] ?? 'no response'];
+        foreach (array_slice($http_response_header ?? [], 1) as $line) {
+            [$k, $v] = array_map('trim', explode(':', $line, 2)) + [1 => ''];
+            $out[strtolower($k)] = $v;
+        }
+
+        return $out;
+    };
+    $fresh = static function () use ($modx, $sourceId, $counting): R2MediaSource {
+        $s = $modx->getObject(modMediaSource::class, $sourceId);
+        $s->setHttpHandler($counting);
+        $s->initialize();
+
+        return $s;
+    };
+    $dir = 'r2ms-live-' . bin2hex(random_bytes(4));
+    $tmp = tempnam(sys_get_temp_dir(), 'r2ms');
+    file_put_contents($tmp, str_repeat('R2 live upload test. ', 200));
+    echo "\n--- writes, in {$dir}/ ---\n";
+
+    $s = $fresh();
+    $ok($s->createContainer($dir, '/'), "create folder {$dir}: " . json_encode($s->getErrors()));
+    $s = $fresh();
+    $ok($s->createContainer('sub', $dir), 'create subfolder: ' . json_encode($s->getErrors()));
+    $s = $fresh();
+    $ok($s->uploadObjectsToContainer($dir, [['name' => 'upload.txt', 'tmp_name' => $tmp, 'error' => 0, 'type' => 'text/html']]), 'upload (streamed PutObject): ' . json_encode($s->getErrors()));
+    $s = $fresh();
+    $ok($s->createObject($dir, 'page.html', '<p>hi</p>') !== false, 'create html file: ' . json_encode($s->getErrors()));
+    $s = $fresh();
+    $ok($s->updateObject("{$dir}/page.html", '<p>updated</p>') !== false, 'update file: ' . json_encode($s->getErrors()));
+    $s = $fresh();
+    $ok(($s->getObjectContents("{$dir}/page.html")['content'] ?? '') === '<p>updated</p>', 'read back the update');
+
+    $h = $headers((string)$s->getObjectUrl("{$dir}/upload.txt"));
+    $ok(str_contains($h['status'], ' 200') && str_starts_with($h['content-type'] ?? '', 'text/plain'), 'public URL: upload stored as text/plain, not the browser\'s type: ' . ($h['content-type'] ?? '-'));
+    $h = $headers((string)$s->getObjectUrl("{$dir}/page.html"));
+    $ok(str_starts_with($h['content-disposition'] ?? '', 'attachment'), 'public URL: html served as attachment: ' . ($h['content-disposition'] ?? '-'));
+
+    $s = $fresh();
+    $ok($s->renameObject("{$dir}/page.html", 'page.txt'), 'rename with new extension (CopyObject REPLACE): ' . json_encode($s->getErrors()));
+    $h = $headers((string)$s->getObjectUrl("{$dir}/page.txt"));
+    $ok(str_starts_with($h['content-type'] ?? '', 'text/plain') && !isset($h['content-disposition']), 'renamed object has the new name\'s headers: ' . json_encode([$h['content-type'] ?? null, $h['content-disposition'] ?? null]));
+    $s = $fresh();
+    $ok($s->moveObject("{$dir}/upload.txt", "{$dir}/sub/"), 'move file into subfolder: ' . json_encode($s->getErrors()));
+    $s = $fresh();
+    $ok($s->renameContainer("{$dir}/sub", 'moved'), 'rename folder (parallel CopyObject + DeleteObjects): ' . json_encode($s->getErrors()));
+    $s = $fresh();
+    $names = array_map(static fn ($n) => html_entity_decode($n['text']), $s->getContainerList($dir));
+    $ok($names === ['moved', 'page.txt'], 'folder contents after the changes: ' . json_encode($names));
+    $s = $fresh();
+    $ok($s->removeObject("{$dir}/page.txt"), 'delete file: ' . json_encode($s->getErrors()));
+
+    $requests = [];
+    $s = $fresh();
+    $ok($s->removeContainer($dir), 'delete the test folder with everything in it (DeleteObjects): ' . json_encode($s->getErrors()));
+    $s = $fresh();
+    $ok($s->getFilesystem()->listContents($dir, true)->toArray() === [], 'test folder is gone');
+    @unlink($tmp);
 }
 
 echo $fail ? "\n{$fail} FAILED\n" : "\nALL PASSED\n";

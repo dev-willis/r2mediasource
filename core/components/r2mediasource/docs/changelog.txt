@@ -1,5 +1,28 @@
 Changelog for R2MediaSource
 
+R2MediaSource 0.3.0-dev
+====================================
+- Uploads (streamed from disk, not loaded into memory), new folders
+  (nested in one go), new and edited text files, renames, drag-and-drop
+  moves and deletes, with the core manager events and manager log entries
+- Folders are R2 "dir/" marker objects. Renaming, moving or deleting a
+  folder handles every object in it: copies run in parallel, deletes in
+  batches of 1000. Folders over max_rename_objects are refused before
+  anything changes; if a copy fails the copies are removed again, and the
+  originals are only deleted once everything was copied
+- Content-Type is set from the file name, never from the browser; files
+  listed in attachment_extensions (HTML, SVG, XML, JS by default) are stored
+  with "Content-Disposition: attachment"
+- Renaming to another extension updates Content-Type and disposition;
+  otherwise copies keep the stored headers
+- New names are checked: no "."/"..", slashes, backslashes, control
+  characters or characters the manager cannot display safely; extensions
+  must be allowed by allowedFileTypes or upload_files
+- Files can be moved to other media sources; names a web server could run
+  (.php, .phtml, .htaccess and similar, in any position) are never moved
+  out of R2
+- upload_maxsize, upload_file_exists and upload_translit are honoured
+
 R2MediaSource 0.2.0-dev
 ====================================
 - Read-only browsing: folder tree, file browser grid, image previews from

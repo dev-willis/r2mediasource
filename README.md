@@ -8,8 +8,9 @@ Requires MODX 3.0+ and PHP 8.1+ with the sodium, fileinfo, mbstring and curl
 extensions. It uses the AWS SDK and Flysystem that ship with MODX
 core, so the package contains no `vendor/` directory.
 
-> **Status: 0.2.0-dev.** Read-only: browsing, previews, viewing and downloading
-> work; uploads and other changes are refused until the next milestone.
+> **Status: 0.3.0-dev.** Browsing, previews, viewing, downloading, uploads,
+> folders, editing, renaming, moving and deleting work. Listing cache, image
+> transforms and multipart uploads are still to come.
 
 ## Why not the core S3 media source?
 
@@ -33,6 +34,10 @@ Flysystem API directly as well as the media source methods.
 | Page that outputs R2 image/file TVs | none (no S3 client is even built) |
 | Open a folder (tree or grid) | 1 `ListObjectsV2` per 1000 entries |
 | View or download a file | 1 `HEAD` + 1 `GET` |
+| Upload or create a file | 1 `HEAD` (exists check) + 1 `PUT` |
+| Create a folder | 1 `ListObjectsV2` (exists check) + 1 `PUT` of the marker |
+| Rename or move a file | `HEAD`s + 1 `CopyObject` + 1 `DeleteObject` |
+| Rename, move or delete a folder of *n* objects | ⌈*n*/1000⌉ `ListObjectsV2` + *n* `CopyObject` (8 in parallel) + ⌈*n*/1000⌉ `DeleteObjects` |
 | Any ACL call | never |
 
 ## Layout
@@ -77,10 +82,13 @@ ddev exec php _build/schema.generate.php        # after editing the schema
 ddev exec php tests/config.test.php     # no database: class map, properties, validation
 ddev exec php tests/manager.test.php    # dev site: manager processors, error log
 ddev exec php tests/browse.test.php     # browsing against an in-process fake R2 (tests/lib/FakeR2.php)
+ddev exec php tests/write.test.php      # uploads, folders, renames, moves, deletes against the fake
 ```
 
-`tests/live.test.php <source id> [folder]` runs read-only checks against a real
-bucket through a media source configured on the dev site. Put its token in
+`tests/live.test.php <source id> [folder] [--write]` runs checks against a real
+bucket through a media source configured on the dev site: read-only by
+default; `--write` also uploads, renames, moves and deletes inside a new
+`r2ms-live-<random>/` folder and removes it afterwards. Put its token in
 `core/config/r2mediasource.config.php` (gitignored) rather than the database.
 
 `tests/package.test.php` installs and uninstalls the built package through
@@ -121,8 +129,17 @@ database.)
   bucket so it grants nothing beyond it.
 - The settings are kept on upgrade and removed on uninstall (an uninstall
   resolver also removes them when core would restore them after a reinstall).
-- Planned: risky file types served as attachments; server-side MIME
-  detection.
+- Content-Type comes from the file name, never from the browser, and
+  HTML, SVG, XML and JavaScript are stored as attachments
+  (`attachment_extensions`), so a file uploaded to the bucket cannot run
+  script on the public domain when opened directly.
+- New names must be displayable by the manager and have an allowed
+  extension. Files whose names a web server could execute are never moved
+  out of R2 into another media source.
+- Folder operations are capped (`max_rename_objects`) and never leave a
+  folder half moved.
+- Uploads must be files PHP received in the request (`is_uploaded_file`).
+- Planned: checking file contents against their extension.
 
 ## License
 

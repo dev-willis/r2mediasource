@@ -1,8 +1,8 @@
 <?php
 /**
- * Read-only browsing against an in-process fake of R2's S3 API (tests/lib/FakeR2.php),
+ * Browsing against an in-process fake of R2's S3 API (tests/lib/FakeR2.php),
  * through the media source methods the manager's processors call. Checks
- * results, escaping, the exact requests made, and that nothing is ever written.
+ * results, escaping and the exact requests made. Writes: tests/write.test.php.
  *
  * Usage (inside DDEV): php tests/browse.test.php
  */
@@ -114,8 +114,9 @@ $ok(!str_contains(json_encode($tree), 'siteX') && !str_contains(json_encode($tre
 $index = array_values(array_filter($tree, static fn ($n) => $n['text'] === 'index.html'))[0] ?? [];
 $ok(($index['urlExternal'] ?? '') === 'https://media.example.com/site/index.html', 'file node has public URL');
 $menuHandlers = array_column($index['menu']['items'] ?? [], 'handler');
-$ok($menuHandlers === ['this.copyRelativePath', 'this.openFile', 'this.downloadFile'], 'file menu offers read actions only: ' . json_encode($menuHandlers));
-$ok(array_column($tree[0]['menu']['items'], 'handler') === ['this.refreshActiveNode', 'this.copyRelativePath'], 'folder menu offers read actions only');
+$ok($menuHandlers === ['this.editFile', 'this.quickUpdateFile', 'this.renameFile', 'this.copyRelativePath', 'this.openFile', 'this.downloadFile', 'this.removeFile'], 'text file menu (admin): edit, rename, view, delete; no visibility: ' . json_encode($menuHandlers));
+$dirHandlers = array_column(array_filter($tree[0]['menu']['items'], 'is_array'), 'handler');
+$ok($dirHandlers === ['this.refreshActiveNode', 'this.createDirectory', 'this.renameDirectory', 'this.copyRelativePath', 'this.removeDirectory', 'this.uploadFiles', 'this.createFile', 'this.quickCreateFile'], 'folder menu (admin) has write actions, no visibility: ' . json_encode($dirHandlers));
 
 $s = $fresh();
 $level = $modx->setLogLevel(modX::LOG_LEVEL_WARN);
@@ -190,38 +191,15 @@ foreach (['../other', 'photos/../../other', "photos\\..\\x", "photos/\0x", "phot
 $s = $fresh();
 $ok($s->getContainerList('forbidden') === [] && isset($s->getErrors()['path']), 'R2 error becomes a manager error');
 
-// --- Writes are refused everywhere ---------------------------------------------------
+// --- Visibility: R2 has no per-object ACLs (writes: tests/write.test.php) ----------------
 $s = $fresh();
-$refused = [
-    $s->createContainer('new', '/'),
-    $s->removeContainer('photos'),
-    $s->renameContainer('photos', 'pics'),
-    $s->createObject('/', 'x.txt', 'x'),
-    $s->updateObject('index.html', 'x'),
-    $s->removeObject('index.html'),
-    $s->renameObject('index.html', 'y.html'),
-    $s->moveObject('index.html', 'photos/'),
-    $s->uploadObjectsToContainer('/', [['name' => 'x.txt', 'tmp_name' => __FILE__, 'error' => 0]]),
-    $s->setVisibility('index.html', 'private'),
-];
-$ok(array_unique($refused, SORT_REGULAR) === [false], 'all media source write operations refused');
-$thrown = 0;
-foreach ([
-    static fn ($fs) => $fs->write('x.txt', 'x'),
-    static fn ($fs) => $fs->delete('index.html'),
-    static fn ($fs) => $fs->createDirectory('new'),
-    static fn ($fs) => $fs->deleteDirectory('photos'),
-    static fn ($fs) => $fs->move('index.html', 'y.html'),
-    static fn ($fs) => $fs->copy('index.html', 'y.html'),
-    static fn ($fs) => $fs->setVisibility('index.html', 'private'),
-] as $op) {
-    try {
-        $op($s->getFilesystem());
-    } catch (FilesystemException) {
-        $thrown++;
-    }
+$ok($s->setVisibility('index.html', 'private') === false && $fake->requests === [], 'setVisibility refused without a request');
+try {
+    $s->getFilesystem()->setVisibility('index.html', 'private');
+    $ok(false, 'Flysystem setVisibility refused');
+} catch (FilesystemException) {
+    $ok($fake->requests === [], 'Flysystem setVisibility refused, no request');
 }
-$ok($thrown === 7 && $fake->requests === [], 'Flysystem writes (used directly by core processors) refused, no requests');
 $ok($s->getFilesystem()->visibility('index.html') === 'public' && $fake->requests === [], 'visibility answered without an ACL request');
 
 // --- Every request was a well-formed, signed, ACL-free read -------------------------

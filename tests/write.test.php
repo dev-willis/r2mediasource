@@ -1,0 +1,344 @@
+<?php
+/**
+ * Writes against an in-process fake of R2's S3 API (tests/lib/FakeR2.php),
+ * through the media source methods the manager's processors call: folders,
+ * files, uploads, renames, moves (also to a local file source), deletes,
+ * folder limits, rollback, and the exact requests made.
+ *
+ * Usage (inside DDEV): php tests/write.test.php
+ */
+
+use League\Flysystem\FilesystemException;
+use MODX\Revolution\modManagerLog;
+use MODX\Revolution\modUser;
+use MODX\Revolution\modX;
+use MODX\Revolution\Sources\modFileMediaSource;
+use MODX\Revolution\Sources\modMediaSource;
+use Psr\Http\Message\RequestInterface;
+use R2MediaSource\Client\CredentialResolver;
+use R2MediaSource\Sources\R2MediaSource;
+use R2MediaSource\Tests\FakeR2;
+
+if (PHP_SAPI !== 'cli') {
+    exit(1);
+}
+
+$root = dirname(__DIR__) . '/';
+require_once $root . 'core/config/config.inc.php';
+require_once MODX_CORE_PATH . 'vendor/autoload.php';
+require_once __DIR__ . '/lib/FakeR2.php';
+
+$_SESSION = [];
+$modx = new modX();
+$modx->initialize('mgr');
+$modx->getService('error', 'error.modError');
+$modx->setLogTarget(['target' => 'FILE', 'options' => ['filename' => 'error.log']]);
+$admin = $modx->getObject(modUser::class, ['username' => 'admin']);
+$admin->addSessionContext('mgr');
+$modx->user = $admin;
+$modx->lexicon->load('file', 'source');
+
+$logFile = MODX_CORE_PATH . 'cache/logs/error.log';
+$logStart = is_file($logFile) ? filesize($logFile) : 0;
+
+$fail = 0;
+$ok = static function (bool $cond, string $msg) use (&$fail): void {
+    echo ($cond ? 'PASS ' : 'FAIL ') . $msg . "\n";
+    if (!$cond) {
+        $fail++;
+    }
+};
+
+$account = str_repeat('0123456789abcdef', 2);
+$secret = 'FAKE-SECRET-' . bin2hex(random_bytes(8));
+$fake = (new FakeR2("{$account}.r2.cloudflarestorage.com", 'test-bucket', 1000))
+    ->put('site/photos/', '')
+    ->put('site/photos/a.jpg', 'A', 'image/jpeg')
+    ->put('site/photos/b.png', 'B', 'image/png')
+    ->put('site/photos/sub/c.gif', 'C', 'image/gif')
+    ->put('site/docs/readme.txt', 'read me', 'text/plain')
+    ->put('site/evil.php', '<?php echo 1;', 'text/plain')     // written by another tool
+    ->put('siteX/keep.txt', 'not ours');
+
+$modx->setOption(CredentialResolver::SETTING_ACCESS_KEY_ID, 'FAKEKEYID');
+$modx->setOption(CredentialResolver::SETTING_SECRET_ACCESS_KEY, $secret);
+$modx->setOption('upload_maxsize', 1048576);
+$modx->setOption('upload_file_exists', true);
+$modx->setOption('upload_translit', false);
+
+$source = $modx->newObject(R2MediaSource::class);
+$source->set('name', 'R2 write test ' . bin2hex(random_bytes(3)));
+$source->set('class_key', R2MediaSource::class);
+$source->setProperties([
+    'account_id' => $account,
+    'bucket' => 'test-bucket',
+    'prefix' => 'site',
+    'public_url' => 'https://media.example.com',
+], true);
+$source->save();
+$sourceId = (int)$source->get('id');
+
+// A local file source, for moves out of R2.
+$localDir = sys_get_temp_dir() . '/r2ms-local-' . bin2hex(random_bytes(4)) . '/';
+mkdir($localDir);
+$local = $modx->newObject(modFileMediaSource::class);
+$local->set('name', 'R2 write test local ' . bin2hex(random_bytes(3)));
+$local->set('class_key', modFileMediaSource::class);
+$local->setProperties(['basePath' => $localDir, 'basePathRelative' => false, 'baseUrl' => 'local/', 'baseUrlRelative' => true], true);
+$local->save();
+$localId = (int)$local->get('id');
+
+$tmpFiles = [];
+register_shutdown_function(static function () use ($modx, $sourceId, $localId, $localDir, &$tmpFiles): void {
+    $modx->getObject(modMediaSource::class, $sourceId)?->remove();
+    $modx->getObject(modMediaSource::class, $localId)?->remove();
+    foreach ($tmpFiles as $f) {
+        @unlink($f);
+    }
+    foreach (glob($localDir . '*') ?: [] as $f) {
+        @unlink($f);
+    }
+    @rmdir($localDir);
+});
+
+/** A fresh instance, the way a processor gets one. */
+$fresh = static function (array $props = []) use ($modx, $sourceId, $fake): R2MediaSource {
+    /** @var R2MediaSource $s */
+    $s = $modx->getObject(modMediaSource::class, $sourceId);
+    if ($props) {
+        $s->setProperties($props, true);
+    }
+    $s->setHttpHandler($fake);
+    $s->initialize();
+    $fake->reset();
+    $fake->failWhen(null);
+
+    return $s;
+};
+$errors = static fn (modMediaSource $s): string => json_encode($s->getErrors());
+$upload = static function (string $name, string $body, string $clientType = 'text/html') use (&$tmpFiles): array {
+    $tmp = tempnam(sys_get_temp_dir(), 'r2up');
+    file_put_contents($tmp, $body);
+    $tmpFiles[] = $tmp;
+
+    return ['name' => $name, 'type' => $clientType, 'tmp_name' => $tmp, 'error' => 0, 'size' => strlen($body)];
+};
+$logCount = static fn (string $action) => $modx->getCount(modManagerLog::class, ['action' => $action]);
+
+// --- Folders -------------------------------------------------------------------------
+$s = $fresh();
+$before = $logCount('directory_create');
+$ok($s->createContainer('new', '/') === true, 'create folder' . $errors($s));
+$ok($fake->object('site/new/') !== null && $fake->log() === ['LIST site/new/', 'PUT site/new/'], 'folder = one existence check + one marker PUT: ' . json_encode($fake->log()));
+$ok($logCount('directory_create') === $before + 1, 'folder creation is in the manager log');
+
+$s = $fresh();
+$ok($s->createContainer('photos', '') === false && str_contains($errors($s), $modx->lexicon('file_folder_err_ae')) && $fake->count('PUT') === 0, 'existing folder refused');
+
+$s = $fresh();
+$ok($s->createContainer('a/b', 'docs') === true && $fake->object('site/docs/a/b/') !== null, 'nested folders in one go');
+
+foreach (['..', '.', '', '  ', "x'y", 'x"y', '<b>', 'a\\b', "x\ty", 'x`y'] as $bad) {
+    $s = $fresh();
+    $ok($s->createContainer($bad, '/') === false && $s->hasErrors() && $fake->requests === [], 'bad folder name refused without requests: ' . json_encode($bad));
+}
+$s = $fresh();
+$ok($s->createContainer('x', '../other') === false && $fake->requests === [], 'parent outside the source refused');
+
+// --- Files ---------------------------------------------------------------------------
+$s = $fresh();
+$ok($s->createObject('docs', 'note.txt', 'hello') === 'docs%2Fnote.txt', 'create file returns its encoded path' . $errors($s));
+$note = $fake->object('site/docs/note.txt');
+$ok($note['body'] === 'hello' && $note['type'] === 'text/plain' && $note['disposition'] === null, 'stored with Content-Type from the name, no disposition');
+$ok($fake->log() === ['HEAD site/docs/note.txt', 'PUT site/docs/note.txt'], 'create = HEAD (exists check) + PUT: ' . json_encode($fake->log()));
+
+$s = $fresh();
+$ok($s->createObject('docs', 'page.html', '<script>x</script>') !== false, 'create html file');
+$page = $fake->object('site/docs/page.html');
+$ok($page['type'] === 'text/html' && $page['disposition'] === 'attachment', 'html stored as attachment (attachment_extensions)');
+
+$s = $fresh();
+$ok($s->createObject('docs', 'note.txt', 'again') === false && $fake->object('site/docs/note.txt')['body'] === 'hello', 'existing file not overwritten (upload_file_exists)');
+
+foreach (['x.php', 'x.phtml', 'noext'] as $bad) {
+    $s = $fresh();
+    $ok($s->createObject('docs', $bad, 'x') === false && $fake->requests === [], "extension not in upload_files refused: {$bad}");
+}
+$s = $fresh();
+$ok($s->createObject('docs', 'sub/x.txt', 'x') === false && $fake->requests === [], 'file name with a slash refused');
+
+$s = $fresh();
+$ok($s->updateObject('docs/note.txt', 'bye') === 'docs%2Fnote.txt' && $fake->object('site/docs/note.txt')['body'] === 'bye', 'update file');
+$s = $fresh();
+$ok($s->updateObject('docs/missing.txt', 'x') === false && $fake->count('PUT') === 0 && str_contains($errors($s), $modx->lexicon('file_err_nf')), 'update of a missing file refused');
+
+// --- Rename --------------------------------------------------------------------------
+$s = $fresh();
+$ok($s->renameObject('docs/note.txt', 'renamed.txt') === true, 'rename file' . $errors($s));
+$ok($fake->object('site/docs/note.txt') === null && $fake->object('site/docs/renamed.txt')['body'] === 'bye', 'renamed: new key, old key gone');
+$copy = array_values(array_filter($fake->requests, static fn (RequestInterface $r) => $r->hasHeader('x-amz-copy-source')))[0];
+$ok(!$copy->hasHeader('x-amz-metadata-directive'), 'same extension: stored headers copied unchanged');
+
+$s = $fresh();
+$ok($s->renameObject('docs/renamed.txt', 'renamed.svg') === true, 'rename to another extension');
+$svg = $fake->object('site/docs/renamed.svg');
+$ok($svg['type'] === 'image/svg+xml' && $svg['disposition'] === 'attachment', 'new extension: Content-Type and disposition set for the new name');
+
+$s = $fresh();
+$ok($s->renameObject('docs/renamed.svg', 'page.html') === false && $fake->count('COPY') === 0, 'rename onto an existing file refused');
+$s = $fresh();
+$ok($s->renameObject('docs/renamed.svg', 'x.php') === false && $fake->requests === [], 'rename to a refused extension');
+$s = $fresh();
+$ok($s->renameObject('docs/renamed.svg', '../../x.svg') === false && $fake->requests === [], 'rename out of the folder refused');
+
+// --- Uploads -------------------------------------------------------------------------
+$s = $fresh();
+$before = $logCount('file_upload');
+$ok($s->uploadObjectsToContainer('photos', [$upload('up.jpg', 'JPEGDATA', 'text/html')]) === true, 'upload' . $errors($s));
+$up = $fake->object('site/photos/up.jpg');
+$ok($up['body'] === 'JPEGDATA' && $up['type'] === 'image/jpeg', 'uploaded; Content-Type from the name, not the browser');
+$ok($logCount('file_upload') === $before + 1, 'upload is in the manager log');
+
+$s = $fresh();
+$ok($s->uploadObjectsToContainer('photos', [$upload('up.jpg', 'OTHER')]) === false && $fake->object('site/photos/up.jpg')['body'] === 'JPEGDATA', 'upload does not overwrite');
+
+$s = $fresh();
+$r = $s->uploadObjectsToContainer('/', [$upload('shell.php', '<?php'), $upload('ok.txt', 'fine'), $upload("x'.txt", 'x')]);
+$ok($r === false && $fake->object('site/shell.php') === null && $fake->object("site/x'.txt") === null && $fake->object('site/ok.txt') !== null, 'bad files in a batch are refused, good ones uploaded');
+
+$modx->setOption('upload_maxsize', 4);
+$s = $fresh();
+$ok($s->uploadObjectsToContainer('/', [$upload('big.txt', 'too big')]) === false && $fake->count('PUT') === 0, 'upload_maxsize enforced');
+$modx->setOption('upload_maxsize', 1048576);
+
+$s = $fresh();
+$ok($s->uploadObjectsToContainer('../escape', [$upload('x.txt', 'x')]) === false && $fake->requests === [], 'upload outside the source refused');
+
+$modx->setOption('upload_translit', true);
+$s = $fresh();
+$s->uploadObjectsToContainer('docs', [$upload('Mein Bild.TXT', 'x')]);
+$ok($fake->keys('site/docs/mein') !== [] || $fake->keys('site/docs/Mein') !== [], 'upload_translit applied: ' . json_encode($fake->keys('site/docs/')));
+$modx->setOption('upload_translit', false);
+
+// --- Move files ----------------------------------------------------------------------
+$s = $fresh();
+$ok($s->moveObject('ok.txt', 'docs/') === true && $fake->object('site/docs/ok.txt') !== null && $fake->object('site/ok.txt') === null, 'drag a file onto a folder' . $errors($s));
+$s = $fresh();
+$ok($s->moveObject('docs/ok.txt', 'photos/a.jpg', 'above') === true && $fake->object('site/photos/ok.txt') !== null, 'drop next to a file: moved into that file\'s folder');
+$s = $fresh();
+$ok($s->moveObject('photos/ok.txt', 'photos/') === true && $fake->requests === [], 'drop on its own folder: nothing to do');
+
+// --- Folder rename and move ----------------------------------------------------------
+$photos = $fake->keys('site/photos/');
+$s = $fresh();
+$ok($s->renameContainer('photos', 'pics') === true, 'rename folder' . $errors($s));
+$moved = $fake->keys('site/pics/');
+$ok($fake->keys('site/photos/') === [] && count($moved) === count($photos) && in_array('site/pics/', $moved, true) && in_array('site/pics/sub/c.gif', $moved, true), 'every object, marker and subfolders included, moved');
+$ok($fake->object('site/pics/b.png')['type'] === 'image/png', 'stored headers kept');
+$ok($fake->count('COPY') === count($photos) && $fake->count('DELETEMANY') === 1, 'one COPY per object, one batched delete');
+
+$s = $fresh();
+$ok($s->renameContainer('pics', 'docs') === false && $fake->count('COPY') === 0, 'rename onto an existing folder refused');
+
+$s = $fresh();
+$ok($s->moveObject('pics/', 'docs/') === true && $fake->object('site/docs/pics/a.jpg') !== null && $fake->keys('site/pics/') === [], 'drag a folder into another' . $errors($s));
+$s = $fresh();
+$ok($s->moveObject('docs/', 'docs/pics/') === false && $fake->count('COPY') === 0 && str_contains($errors($s), $modx->lexicon('r2mediasource.err_into_itself')), 'folder into itself refused');
+
+// Limit: refused before anything changes.
+$s = $fresh(['max_rename_objects' => 3]);
+$ok($s->renameContainer('docs', 'documents') === false && $fake->count('COPY') === 0 && str_contains($errors($s), '3'), 'folder over max_rename_objects: rename refused, nothing copied');
+$s = $fresh(['max_rename_objects' => 3]);
+$ok($s->removeContainer('docs') === false && $fake->count('DELETEMANY') === 0 && $fake->keys('site/docs/') !== [], 'folder over max_rename_objects: delete refused, nothing deleted');
+
+// Rollback: one copy fails -> copies removed, original untouched.
+$docs = $fake->keys('site/docs/');
+$s = $fresh();
+$fake->failWhen(static fn (RequestInterface $r, string $key) => $r->hasHeader('x-amz-copy-source') && str_ends_with($key, 'readme.txt') ? 500 : null);
+$ok($s->renameContainer('docs', 'documents') === false, 'a failed copy fails the rename');
+$ok($fake->keys('site/docs/') === $docs && $fake->keys('site/documents/') === [], 'rolled back: original intact, no partial copy left');
+$fake->failWhen(null);
+
+// Copies succeed, deleting the originals fails -> both exist, user told.
+$s = $fresh();
+$fake->failWhen(static fn (RequestInterface $r) => $r->getMethod() === 'POST' ? 500 : null);
+$ok($s->renameContainer('docs', 'documents') === false && str_contains($errors($s), $modx->lexicon('r2mediasource.err_partially_moved')), 'failed delete after copying is reported as such');
+$ok($fake->keys('site/docs/') === $docs && count($fake->keys('site/documents/')) === count($docs), 'nothing lost: both copies exist');
+$fake->failWhen(null);
+
+// --- Delete --------------------------------------------------------------------------
+$s = $fresh();
+$ok($s->removeObject('docs/page.html') === true && $fake->object('site/docs/page.html') === null, 'delete file');
+$s = $fresh();
+$ok($s->removeObject('docs/page.html') === false && $fake->count('DELETE') === 0, 'delete of a missing file reports not found');
+$s = $fresh();
+$ok($s->removeContainer('documents') === true && $fake->keys('site/documents/') === [] && $fake->keys('siteX/') === ['siteX/keep.txt'], 'delete folder with everything in it, nothing outside');
+foreach (['/', '', '..', 'docs/../..'] as $bad) {
+    $s = $fresh();
+    $ok($s->removeContainer($bad) === false && $fake->count('DELETEMANY') === 0, 'root or outside folder never deleted: ' . json_encode($bad));
+}
+
+$many = new FakeR2("{$account}.r2.cloudflarestorage.com", 'test-bucket', 1000);
+for ($i = 0; $i < 2100; $i++) {
+    $many->put(sprintf('site/bulk/f%04d.txt', $i));
+}
+$s = $modx->getObject(modMediaSource::class, $sourceId);
+$s->setProperties(['max_rename_objects' => 5000], true);
+$s->setHttpHandler($many);
+$s->initialize();
+$ok($s->removeContainer('bulk') === true && $many->keys('site/bulk/') === [] && $many->count('DELETEMANY') === 3, '2100 objects deleted in 3 batches of at most 1000');
+
+// --- Move to another media source ----------------------------------------------------
+$s = $fresh();
+$ok($s->moveObject('evil.php', '/', 'append', $localId) === false && !is_file($localDir . 'evil.php') && $fake->object('site/evil.php') !== null, 'PHP file from the bucket never moved into a local source');
+$s = $fresh();
+$ok($s->moveObject('docs/readme.txt', '/', 'append', $localId) === true, 'move a file to a local source' . $errors($s));
+$ok(is_file($localDir . 'readme.txt') && file_get_contents($localDir . 'readme.txt') === 'read me' && $fake->object('site/docs/readme.txt') === null, 'file arrived locally, removed from R2');
+$s = $fresh();
+$ok($s->moveObject('docs/', '/', 'append', $localId) === false && $fake->count('COPY') === 0, 'folders are not moved between sources');
+$s = $fresh();
+$ok($s->moveObject('docs/renamed.svg', '/', 'append', 99999) === false && str_contains($errors($s), $modx->lexicon('permission_denied')), 'unknown destination source refused (no fallback to the default source)');
+
+// --- Flysystem directly (core's MountManager and processors use it) -----------------------
+$s = $fresh();
+$thrown = 0;
+foreach ([
+    static fn ($fs) => $fs->write("x'.txt", 'x'),
+    static fn ($fs) => $fs->createDirectory('<b>'),
+    static fn ($fs) => $fs->deleteDirectory(''),
+    static fn ($fs) => $fs->write('../x.txt', 'x'),
+    static fn ($fs) => $fs->write(str_repeat('a', 1020) . '.txt', 'x'),
+] as $op) {
+    try {
+        $op($s->getFilesystem());
+    } catch (FilesystemException) {
+        $thrown++;
+    }
+}
+$ok($thrown === 5 && $fake->requests === [], 'adapter refuses unsafe names, the root, traversal and over-long keys, without requests');
+
+// --- Every write request was signed and ACL-free -------------------------------------------
+$s = $fresh();
+$s->createObject('', 'last.txt', 'x');
+$s->renameObject('last.txt', 'last.html');
+$s->removeObject('last.html');
+$okRequests = $fake->requests !== [];
+foreach ($fake->requests as $r) {
+    $okRequests = $okRequests
+        && str_contains($r->getHeaderLine('Authorization'), '/auto/s3/aws4_request')
+        && !$r->hasHeader('x-amz-acl') && !str_contains($r->getUri()->getQuery(), 'acl')
+        && $r->getUri()->getHost() === "{$account}.r2.cloudflarestorage.com";
+}
+$ok($okRequests, 'write requests: SigV4 region "auto", account endpoint, never an ACL');
+
+// --- Log -----------------------------------------------------------------------------
+$log = is_file($logFile) ? (string)file_get_contents($logFile, false, null, $logStart) : '';
+$ok(str_contains($log, 'CopyObject, InternalError, HTTP 500') && str_contains($log, 'DeleteObjects, InternalError, HTTP 500'), 'R2 failures logged with operation and status');
+$ok(!str_contains($log, $secret) && !str_contains($log, 'r2.cloudflarestorage.com'), 'log has no secret and no request URLs');
+$ok(!preg_match('/Undefined|Deprecated|Warning: |Notice/i', $log), 'no PHP warnings or deprecations');
+if ($log !== '') {
+    echo "--- new error.log entries ---\n{$log}-----------------------------\n";
+}
+
+echo $fail ? "\n{$fail} FAILED\n" : "\nALL PASSED\n";
+exit($fail ? 1 : 0);

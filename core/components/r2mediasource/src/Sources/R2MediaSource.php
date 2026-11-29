@@ -5,13 +5,16 @@ namespace R2MediaSource\Sources;
 use League\Flysystem\DirectoryAttributes;
 use League\Flysystem\FileAttributes;
 use League\Flysystem\FilesystemException;
+use League\Flysystem\MountManager;
 use MODX\Revolution\Sources\modMediaSource;
 use R2MediaSource\Client\ClientFactory;
 use R2MediaSource\Client\CredentialResolver;
 use R2MediaSource\Client\Credentials;
 use R2MediaSource\Config\InvalidConfigException;
 use R2MediaSource\Config\SourceConfig;
+use R2MediaSource\Flysystem\PartiallyMoved;
 use R2MediaSource\Flysystem\R2Adapter;
+use R2MediaSource\Flysystem\TooManyObjects;
 use R2MediaSource\Support\ErrorDescriber;
 use R2MediaSource\Support\PathGuard;
 use Throwable;
@@ -24,8 +27,9 @@ use xPDO\xPDO;
  * source makes object ACL calls that R2 does not implement, checks the bucket
  * on every initialize and issues per-file metadata requests while listing.
  *
- * This version browses read-only: listing, previews, viewing and downloading.
- * Every write operation is refused here and again in the Flysystem adapter.
+ * Browsing, previews, viewing, downloading, uploads, editing text files,
+ * folders, renaming, moving and deleting. Folders exist as "dir/" marker
+ * objects and key prefixes; folder renames and moves copy every object.
  */
 class R2MediaSource extends modMediaSource
 {
@@ -90,6 +94,8 @@ class R2MediaSource extends modMediaSource
             static fn () => ClientFactory::get($config, $credentials, $handler),
             $config->bucket,
             $config->prefix,
+            attachmentExtensions: $config->attachmentExtensions,
+            maxObjects: $config->maxRenameObjects,
         ));
 
         return true;
@@ -470,7 +476,8 @@ class R2MediaSource extends modMediaSource
     }
 
     /*
-     * Context menus: read-only actions only in this version.
+     * Context menus: as core's, without visibility (R2 has no per-object
+     * ACLs) and unpacking (local file sources only).
      */
 
     /**
@@ -478,10 +485,30 @@ class R2MediaSource extends modMediaSource
      */
     protected function getListDirContextMenu()
     {
-        return [
-            ['text' => $this->xpdo->lexicon('directory_refresh'), 'handler' => 'this.refreshActiveNode'],
-            ['text' => $this->xpdo->lexicon('file_folder_copy_path'), 'handler' => 'this.copyRelativePath'],
-        ];
+        $canSave = $this->checkPolicy('save');
+        $canCreate = $this->checkPolicy('create');
+        $menu = [['text' => $this->xpdo->lexicon('directory_refresh'), 'handler' => 'this.refreshActiveNode']];
+        if ($canCreate && $this->hasPermission('directory_create')) {
+            $menu[] = ['text' => $this->xpdo->lexicon('file_folder_create_here'), 'handler' => 'this.createDirectory'];
+        }
+        if ($canSave && $this->hasPermission('directory_update')) {
+            $menu[] = ['text' => $this->xpdo->lexicon('file_folder_rename'), 'handler' => 'this.renameDirectory'];
+        }
+        $menu[] = ['text' => $this->xpdo->lexicon('file_folder_copy_path'), 'handler' => 'this.copyRelativePath'];
+        if ($this->checkPolicy('remove') && $this->hasPermission('directory_remove')) {
+            $menu[] = '-';
+            $menu[] = ['text' => $this->xpdo->lexicon('file_folder_remove'), 'handler' => 'this.removeDirectory'];
+        }
+        if ($canCreate && $this->hasPermission('file_upload')) {
+            $menu[] = '-';
+            $menu[] = ['text' => $this->xpdo->lexicon('upload_files'), 'handler' => 'this.uploadFiles'];
+        }
+        if ($canCreate && $this->hasPermission('file_create')) {
+            $menu[] = ['text' => $this->xpdo->lexicon('file_create'), 'handler' => 'this.createFile'];
+            $menu[] = ['text' => $this->xpdo->lexicon('quick_create_file'), 'handler' => 'this.quickCreateFile'];
+        }
+
+        return $menu;
     }
 
     /**
@@ -493,6 +520,13 @@ class R2MediaSource extends modMediaSource
     protected function getListFileContextMenu($path, $editable = true, $data = [])
     {
         $menu = [];
+        if ($this->checkPolicy('save') && $this->hasPermission('file_update')) {
+            if (in_array(self::extension((string)$path), self::TEXT_EXTENSIONS, true)) {
+                $menu[] = ['text' => $this->xpdo->lexicon('file_edit'), 'handler' => 'this.editFile'];
+                $menu[] = ['text' => $this->xpdo->lexicon('quick_update_file'), 'handler' => 'this.quickUpdateFile'];
+            }
+            $menu[] = ['text' => $this->xpdo->lexicon('file_rename'), 'handler' => 'this.renameFile'];
+        }
         if ($this->hasPermission('file_view')) {
             $menu[] = ['text' => $this->xpdo->lexicon('file_copy_path'), 'handler' => 'this.copyRelativePath'];
             if (!empty($data['urlExternal'])) {
@@ -502,62 +536,418 @@ class R2MediaSource extends modMediaSource
                 $menu[] = ['text' => $this->xpdo->lexicon('file_download'), 'handler' => 'this.downloadFile'];
             }
         }
+        if ($this->checkPolicy('remove') && $this->hasPermission('file_remove')) {
+            $menu[] = '-';
+            $menu[] = ['text' => $this->xpdo->lexicon('file_remove'), 'handler' => 'this.removeFile'];
+        }
 
         return $menu;
     }
 
     /*
-     * Writes: refused in this version.
+     * Writes. Core processors check the user's permission and the source
+     * policy before calling these; here every path and new name is checked,
+     * and R2's lack of real folders is handled.
      */
 
+    /**
+     * @param string $name new folder name; may contain "/" to create nested folders
+     * @param string $parentContainer
+     * @return bool
+     */
     public function createContainer($name, $parentContainer)
     {
-        return $this->refuseWrite('name');
+        $parent = $this->requestPath($parentContainer);
+        $path = $parent === null ? null : $this->newPath($parent, (string)$name, true);
+        if ($path === null || !$this->filesystem) {
+            return false;
+        }
+
+        try {
+            if ($this->r2()->directoryExists($path)) {
+                $this->addError('name', $this->xpdo->lexicon('file_folder_err_ae'));
+
+                return false;
+            }
+            $this->filesystem->createDirectory($path);
+        } catch (FilesystemException $e) {
+            return $this->writeFailed('name', 'create folder', $path, $e);
+        }
+
+        $this->xpdo->invokeEvent('OnFileManagerDirCreate', ['directory' => $path, 'source' => $this]);
+        $this->xpdo->logManagerAction('directory_create', '', "{$this->get('name')}: {$path}");
+
+        return true;
     }
 
+    /**
+     * Deletes a folder and everything in it (refused above max_rename_objects).
+     *
+     * @param string $path
+     * @return bool
+     */
     public function removeContainer($path)
     {
-        return $this->refuseWrite('path');
+        $dir = $this->requestPath($path);
+        if ($dir === '') {
+            $this->addError('path', $this->xpdo->lexicon('file_folder_err_invalid'));
+        }
+        if ($dir === null || $dir === '' || !$this->filesystem) {
+            return false;
+        }
+
+        try {
+            $this->filesystem->deleteDirectory($dir);
+        } catch (FilesystemException $e) {
+            return $this->writeFailed('path', 'delete folder', $dir, $e);
+        }
+
+        $this->xpdo->invokeEvent('OnFileManagerDirRemove', ['directory' => $dir, 'source' => $this]);
+        $this->xpdo->logManagerAction('directory_remove', '', "{$this->get('name')}: {$dir}");
+
+        return true;
     }
 
+    /**
+     * Renames a folder: every object in it is copied, then the originals are
+     * deleted (refused above max_rename_objects).
+     *
+     * @param string $oldPath
+     * @param string $newName
+     * @return bool
+     */
     public function renameContainer($oldPath, $newName)
     {
-        return $this->refuseWrite('name');
+        $old = $this->requestPath($oldPath);
+        if ($old === '') {
+            $this->addError('path', $this->xpdo->lexicon('file_folder_err_invalid'));
+        }
+        $new = $old === null || $old === '' ? null : $this->newPath(self::parentOf($old), (string)$newName);
+        if ($new === null || !$this->filesystem) {
+            return false;
+        }
+        if ($new === $old) {
+            return true;
+        }
+
+        try {
+            if ($this->r2()->directoryExists($new)) {
+                $this->addError('name', $this->xpdo->lexicon('file_folder_err_ae'));
+
+                return false;
+            }
+            $this->r2()->moveDirectory($old, $new);
+        } catch (FilesystemException $e) {
+            return $this->writeFailed('name', 'rename folder', $old, $e);
+        }
+
+        $this->xpdo->invokeEvent('OnFileManagerDirRename', ['directory' => $new, 'source' => $this]);
+        $this->xpdo->logManagerAction('directory_rename', '', "{$this->get('name')}: {$old} -> {$new}");
+
+        return true;
     }
 
+    /**
+     * @param string $path folder
+     * @param string $name
+     * @param string $content
+     * @return bool|string the new file's path, URL-encoded
+     */
     public function createObject($path, $name, $content)
     {
-        return $this->refuseWrite('name');
+        $dir = $this->requestPath($path);
+        $file = $dir === null ? null : $this->newPath($dir, (string)$name);
+        if ($file === null || !$this->checkFileType($file) || !$this->filesystem) {
+            return false;
+        }
+
+        try {
+            if ($this->checkFileExists() && $this->filesystem->fileExists($file)) {
+                $this->addError('name', sprintf($this->xpdo->lexicon('file_err_ae'), self::html(basename($file))));
+
+                return false;
+            }
+            $this->filesystem->write($file, (string)$content);
+        } catch (FilesystemException $e) {
+            return $this->writeFailed('name', 'create', $file, $e);
+        }
+
+        $this->xpdo->invokeEvent('OnFileManagerFileCreate', ['path' => $file, 'source' => $this]);
+        $this->xpdo->logManagerAction('file_create', '', "{$this->get('name')}: {$file}");
+
+        return rawurlencode($file);
     }
 
+    /**
+     * @param string $path
+     * @param string $content
+     * @return bool|string the file's path, URL-encoded
+     */
     public function updateObject($path, $content)
     {
-        return $this->refuseWrite('file');
+        $file = $this->requestPath($path);
+        if ($file === '') {
+            $this->addError('file', $this->xpdo->lexicon('file_err_nf'));
+        }
+        if ($file === null || $file === '' || !$this->checkFileType($file) || !$this->filesystem) {
+            return false;
+        }
+
+        try {
+            if (!$this->filesystem->fileExists($file)) {
+                $this->addError('file', $this->xpdo->lexicon('file_err_nf'));
+
+                return false;
+            }
+            $this->filesystem->write($file, (string)$content);
+        } catch (FilesystemException $e) {
+            return $this->writeFailed('file', 'update', $file, $e);
+        }
+
+        $this->xpdo->invokeEvent('OnFileManagerFileUpdate', ['path' => $file, 'source' => $this]);
+        $this->xpdo->logManagerAction('file_update', '', "{$this->get('name')}: {$file}");
+
+        return rawurlencode($file);
     }
 
+    /**
+     * @param string $path
+     * @return bool
+     */
     public function removeObject($path)
     {
-        return $this->refuseWrite('file');
+        $file = $this->requestPath($path);
+        if ($file === '') {
+            $this->addError('file', $this->xpdo->lexicon('file_err_nf'));
+        }
+        if ($file === null || $file === '' || !$this->checkFileType($file) || !$this->filesystem) {
+            return false;
+        }
+
+        try {
+            if (!$this->filesystem->fileExists($file)) {
+                $this->addError('file', $this->xpdo->lexicon('file_err_nf'));
+
+                return false;
+            }
+            $this->filesystem->delete($file);
+        } catch (FilesystemException $e) {
+            return $this->writeFailed('file', 'delete', $file, $e);
+        }
+
+        $this->xpdo->invokeEvent('OnFileManagerFileRemove', ['directory' => $file, 'source' => $this]);
+        $this->xpdo->logManagerAction('file_remove', '', "{$this->get('name')}: {$file}");
+
+        return true;
     }
 
+    /**
+     * @param string $oldPath
+     * @param string $newName
+     * @return bool
+     */
     public function renameObject($oldPath, $newName)
     {
-        return $this->refuseWrite('name');
+        $old = $this->requestPath($oldPath);
+        if ($old === '') {
+            $this->addError('name', $this->xpdo->lexicon('file_err_nf'));
+        }
+        $new = $old === null || $old === '' ? null : $this->newPath(self::parentOf($old), (string)$newName);
+        if ($new === null || !$this->checkFileType($new) || !$this->filesystem) {
+            return false;
+        }
+        if ($new === $old) {
+            return true;
+        }
+
+        return $this->moveFileWithin($old, $new, 'name', 'OnFileManagerFileRename', 'file_rename');
     }
 
+    /**
+     * Drag and drop in the tree. $to is the folder dropped on ("append"), or
+     * the item dropped next to ("above"/"below"), whose folder is used.
+     * Folders can only be moved within this media source; files can also be
+     * moved to another one.
+     *
+     * @param string $from
+     * @param string $to
+     * @param string $point
+     * @param int $to_source
+     * @return bool
+     */
     public function moveObject($from, $to, $point = 'append', $to_source = 0)
     {
-        return $this->refuseWrite('from');
+        $isDir = str_ends_with((string)$from, '/');
+        $source = $this->requestPath($from);
+        $target = $this->requestPath($to);
+        if ($source === '') {
+            $this->addError('from', $this->xpdo->lexicon('file_folder_err_ns'));
+        }
+        if ($source === null || $source === '' || $target === null || !$this->filesystem) {
+            return false;
+        }
+        $destDir = $point === 'append' ? $target : self::parentOf($target);
+        $dest = $this->newPath($destDir, basename($source));
+        if ($dest === null) {
+            return false;
+        }
+
+        $toSourceId = (int)$to_source;
+        if ($toSourceId && $toSourceId !== (int)$this->get('id')) {
+            if ($isDir) {
+                $this->addError('source', $this->xpdo->lexicon('no_move_folder'));
+
+                return false;
+            }
+
+            return $this->moveToSource($source, $dest, $toSourceId);
+        }
+        if ($dest === $source) {
+            return true;
+        }
+
+        if (!$isDir) {
+            return $this->moveFileWithin($source, $dest, 'from', 'OnFileManagerMoveObject', null);
+        }
+        if (str_starts_with($dest . '/', $source . '/')) {
+            $this->addError('from', $this->xpdo->lexicon('r2mediasource.err_into_itself'));
+
+            return false;
+        }
+        try {
+            if ($this->r2()->directoryExists($dest)) {
+                $this->addError('from', $this->xpdo->lexicon('file_folder_err_ae'));
+
+                return false;
+            }
+            $this->r2()->moveDirectory($source, $dest);
+        } catch (FilesystemException $e) {
+            return $this->writeFailed('from', 'move folder', $source, $e);
+        }
+        $this->xpdo->invokeEvent('OnFileManagerMoveObject', ['from' => $source . '/', 'to' => $dest . '/', 'source' => $this, 'toSource' => false]);
+        $this->xpdo->logManagerAction('directory_rename', '', "{$this->get('name')}: {$source} -> {$dest}");
+
+        return true;
     }
 
+    /**
+     * Uploads $_FILES-style entries, streaming each file from disk.
+     *
+     * @param string $container
+     * @param array $objects
+     * @return bool
+     */
     public function uploadObjectsToContainer($container, array $objects = [])
     {
-        return $this->refuseWrite('path');
+        $dir = $this->requestPath($container);
+        if ($dir === null || !$this->filesystem) {
+            return false;
+        }
+
+        $maxFileSize = min((int)$this->xpdo->getOption('upload_maxsize', null, 1048576), R2Adapter::MAX_SINGLE_PART_BYTES);
+        $uploaded = [];
+        foreach ($objects as $key => $file) {
+            $this->xpdo->invokeEvent('OnFileManagerBeforeUpload', [
+                'files' => &$objects,
+                'file' => &$file,
+                'directory' => $dir,
+                'source' => $this,
+            ]);
+            if (!is_array($file) || ($file['error'] ?? 1) != 0 || empty($file['name']) || !is_string($file['tmp_name'] ?? null)) {
+                continue;
+            }
+            // Only files PHP received in this request (any file on the server
+            // could otherwise be published by passing its path).
+            if (PHP_SAPI !== 'cli' && !is_uploaded_file($file['tmp_name'])) {
+                $this->addError('path', $this->xpdo->lexicon('file_err_upload'));
+                continue;
+            }
+
+            $name = (string)$file['name'];
+            if ((bool)$this->xpdo->getOption('upload_translit')) {
+                $pattern = $this->xpdo->getOption('upload_translit_restrict_chars_pattern');
+                $filtered = $this->xpdo->filterPathSegment($name, $pattern
+                    ? ['friendly_alias_restrict_chars' => 'pattern', 'friendly_alias_restrict_chars_pattern' => $pattern]
+                    : []);
+                if ($filtered !== $name) {
+                    $name = $filtered;
+                    $file['name'] = $filtered;
+                    $this->xpdo->invokeEvent('OnFileManagerFileRename', ['path' => ltrim($dir . '/' . $name, '/'), 'source' => $this]);
+                }
+            }
+            $path = $this->newPath($dir, $name);
+            if ($path === null || !$this->checkFileType($path)) {
+                continue;
+            }
+            $size = (int)@filesize($file['tmp_name']);
+            if ($size > $maxFileSize) {
+                $this->addError('path', $this->xpdo->lexicon('file_err_too_large', ['size' => $size, 'allowed' => $maxFileSize]));
+                continue;
+            }
+
+            $stream = null;
+            try {
+                if ($this->checkFileExists() && $this->filesystem->fileExists($path)) {
+                    $this->addError('path', sprintf($this->xpdo->lexicon('file_err_ae'), self::html(basename($path))));
+                    continue;
+                }
+                $stream = @fopen($file['tmp_name'], 'rb');
+                if (!is_resource($stream)) {
+                    $this->addError('path', $this->xpdo->lexicon('file_err_upload'));
+                    continue;
+                }
+                $this->filesystem->writeStream($path, $stream);
+            } catch (FilesystemException $e) {
+                $this->writeFailed('path', 'upload', $path, $e);
+                continue;
+            } finally {
+                if (is_resource($stream)) {
+                    fclose($stream);
+                }
+            }
+            $objects[$key] = $file;
+            $uploaded[] = $path;
+        }
+
+        $this->xpdo->invokeEvent('OnFileManagerUpload', ['files' => &$objects, 'directory' => $dir, 'source' => $this]);
+        if ($uploaded) {
+            $this->xpdo->logManagerAction('file_upload', '', "{$this->get('name')}: " . ($dir === '' ? '/' : $dir));
+        }
+
+        return !$this->hasErrors();
     }
 
+    /**
+     * R2 has no per-object ACLs; bucket access decides.
+     */
     public function setVisibility($path, $visibility)
     {
-        return $this->refuseWrite('path');
+        $this->addError('path', $this->xpdo->lexicon('r2mediasource.err_visibility'));
+
+        return false;
+    }
+
+    /**
+     * Extension check for every name that is created or changed: the
+     * allowedFileTypes property, or else the upload_files system setting;
+     * skipExtensions are refused too, as they would be hidden.
+     *
+     * @param string $filename
+     * @return bool
+     */
+    protected function checkFileType($filename)
+    {
+        $properties = $this->getPropertyListWithDefaults();
+        $allowed = self::extensionList($properties['allowedFileTypes'] ?? '')
+            ?: self::extensionList($this->xpdo->getOption('upload_files', null, ''));
+        $ext = strtolower(pathinfo((string)$filename, PATHINFO_EXTENSION));
+        if (($allowed && !in_array($ext, $allowed, true)) || in_array($ext, self::extensionList($properties['skipExtensions'] ?? ''), true)) {
+            $this->addError('path', $this->xpdo->lexicon('file_err_ext_not_allowed', ['ext' => self::html($ext)]));
+
+            return false;
+        }
+
+        return true;
     }
 
     /*
@@ -671,6 +1061,163 @@ class R2MediaSource extends modMediaSource
     }
 
     /**
+     * Moves one file inside this source: copy, then delete the original.
+     */
+    private function moveFileWithin(string $old, string $new, string $field, string $event, ?string $logAction): bool
+    {
+        try {
+            if (!$this->filesystem->fileExists($old)) {
+                $this->addError($field, $this->xpdo->lexicon('file_err_nf'));
+
+                return false;
+            }
+            if ($this->checkFileExists() && $this->filesystem->fileExists($new)) {
+                $this->addError($field, sprintf($this->xpdo->lexicon('file_err_ae'), self::html(basename($new))));
+
+                return false;
+            }
+            if ($this->filesystem->fileSize($old) > R2Adapter::MAX_SINGLE_PART_BYTES) {
+                $this->addError($field, $this->xpdo->lexicon('r2mediasource.err_copy_too_large'));
+
+                return false;
+            }
+            $this->filesystem->move($old, $new);
+        } catch (FilesystemException $e) {
+            return $this->writeFailed($field, 'move', $old, $e);
+        }
+
+        if ($event === 'OnFileManagerMoveObject') {
+            $this->xpdo->invokeEvent($event, ['from' => $old, 'to' => $new, 'source' => $this, 'toSource' => false]);
+        } else {
+            $this->xpdo->invokeEvent($event, ['path' => $new, 'source' => $this]);
+        }
+        $this->xpdo->logManagerAction($logAction ?? 'file_rename', '', "{$this->get('name')}: {$old} -> {$new}");
+
+        return true;
+    }
+
+    /**
+     * Moves a file to another media source, as core does, after checking the
+     * user may save there. Names that a web server could execute are refused
+     * outright when the destination is not R2: bucket keys can be written by
+     * other tools, and a local file source may sit in the web root.
+     */
+    private function moveToSource(string $source, string $dest, int $toSourceId): bool
+    {
+        $toSource = modMediaSource::getDefaultSource($this->xpdo, $toSourceId);
+        if (!$toSource || (int)$toSource->get('id') !== $toSourceId || !$toSource->getWorkingContext()
+            || !$toSource->initialize() || !$toSource->checkPolicy('save')) {
+            $this->addError('source', $this->xpdo->lexicon('permission_denied'));
+
+            return false;
+        }
+        if (!$toSource instanceof self && self::isServerExecutable(basename($dest))) {
+            $this->addError('source', $this->xpdo->lexicon('file_err_ext_not_allowed', ['ext' => self::html(strtolower(pathinfo($dest, PATHINFO_EXTENSION)))]));
+
+            return false;
+        }
+        if (!$toSource->checkFileType($dest)) {
+            foreach ($toSource->getErrors() as $message) {
+                $this->addError('source', $message);
+            }
+
+            return false;
+        }
+
+        try {
+            if ($toSource->checkFileExists() && $toSource->getFilesystem()->fileExists($dest)) {
+                $this->addError('source', sprintf($this->xpdo->lexicon('file_err_ae'), self::html(basename($dest))));
+
+                return false;
+            }
+            (new MountManager(['from' => $this->filesystem, 'to' => $toSource->getFilesystem()]))
+                ->move('from://' . $source, 'to://' . $dest);
+        } catch (FilesystemException $e) {
+            return $this->writeFailed('source', 'move', $source, $e);
+        }
+
+        $this->xpdo->invokeEvent('OnFileManagerMoveObject', ['from' => $source, 'to' => $dest, 'source' => $this, 'toSource' => $toSource]);
+        $this->xpdo->logManagerAction('file_rename', '', "{$this->get('name')}: {$source} -> {$toSource->get('name')}: {$dest}");
+
+        return true;
+    }
+
+    /**
+     * Joins a folder and a new name, and checks the result. A name must not
+     * be empty, ".", "..", contain a backslash or control characters, or
+     * contain characters the manager cannot display safely (the object would
+     * be hidden from listings). "/" is only allowed for nested new folders.
+     * Adds an error and returns null if the name is unusable.
+     */
+    private function newPath(string $dir, string $name, bool $nested = false): ?string
+    {
+        $name = trim($name);
+        if ($nested) {
+            $name = trim($name, '/');
+        }
+        $segments = $name === '' ? [] : explode('/', $name);
+        $valid = $segments !== [] && ($nested || count($segments) === 1);
+        foreach ($segments as $segment) {
+            $valid = $valid && $segment !== '' && trim($segment) === $segment && PathGuard::isDisplaySafe($segment);
+        }
+        $path = $valid ? PathGuard::tryNormalize(($dir === '' ? '' : $dir . '/') . $name) : null;
+        if ($path === null || $path === '') {
+            $this->addError('name', $this->xpdo->lexicon('r2mediasource.err_name'));
+
+            return null;
+        }
+
+        return $path;
+    }
+
+    private function writeFailed(string $field, string $action, string $path, FilesystemException $e): bool
+    {
+        if ($e instanceof TooManyObjects) {
+            $this->addError($field, $this->xpdo->lexicon('r2mediasource.err_too_many_objects', ['max' => $e->limit]));
+
+            return false;
+        }
+        $this->addError($field, $this->xpdo->lexicon($e instanceof PartiallyMoved ? 'r2mediasource.err_partially_moved' : 'r2mediasource.err_request'));
+        $this->logFailure($action, $path, $e);
+
+        return false;
+    }
+
+    /**
+     * The adapter, for the folder operations Flysystem's API does not have.
+     */
+    private function r2(): R2Adapter
+    {
+        return $this->adapter;
+    }
+
+    private static function parentOf(string $path): string
+    {
+        $pos = strrpos($path, '/');
+
+        return $pos === false ? '' : substr($path, 0, $pos);
+    }
+
+    /**
+     * Names a web server may execute or treat as configuration.
+     */
+    private static function isServerExecutable(string $name): bool
+    {
+        $lower = strtolower($name);
+        if (in_array($lower, ['.htaccess', '.htpasswd', '.user.ini', 'web.config'], true)) {
+            return true;
+        }
+        foreach (explode('.', $lower) as $i => $part) {
+            // Every extension counts: Apache may run "x.php.jpg" as PHP.
+            if ($i > 0 && preg_match('/^(php\d*|phtml|pht|phar|phps|cgi|pl|py|asp|aspx|jsp|sh|shtml)$/D', $part)) {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    /**
      * Normalizes a path from a manager request; adds an error and returns
      * null if it is malformed. Core processors have already URL-decoded it.
      */
@@ -682,13 +1229,6 @@ class R2MediaSource extends modMediaSource
         }
 
         return $normalized;
-    }
-
-    private function refuseWrite(string $field): bool
-    {
-        $this->addError($field, $this->xpdo->lexicon('r2mediasource.err_read_only'));
-
-        return false;
     }
 
     /**
@@ -786,8 +1326,6 @@ class R2MediaSource extends modMediaSource
             'bucket' => $own('bucket', 'textfield', ''),
             'prefix' => $own('prefix', 'textfield', ''),
             'public_url' => $own('public_url', 'textfield', ''),
-            // Stored as properties for now; milestone 4 encrypts them at rest
-            // and stops returning them to the manager.
             'image_transform' => $own('image_transform', 'combo-boolean', false),
             'listing_cache_ttl' => $own('listing_cache_ttl', 'numberfield', SourceConfig::DEFAULT_LISTING_CACHE_TTL),
             'multipart_threshold' => $own('multipart_threshold', 'numberfield', SourceConfig::DEFAULT_MULTIPART_THRESHOLD_MB),

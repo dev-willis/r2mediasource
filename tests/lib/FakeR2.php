@@ -12,17 +12,20 @@ use Psr\Http\Message\RequestInterface;
  * In-process stand-in for R2's S3 API, used as the S3 client's http_handler.
  *
  * Understands ListObjectsV2 (with small pages, to exercise pagination),
- * HeadObject and GetObject on one path-style bucket, and records every request.
+ * HeadObject, GetObject, PutObject, CopyObject, DeleteObject and
+ * DeleteObjects on one path-style bucket, and records every request.
  * Anything else gets 501, so unexpected calls (ACLs, bucket checks) show up.
  */
 final class FakeR2
 {
     /** @var list<RequestInterface> */
     public array $requests = [];
-    /** @var array<string, array{body: string, type: string, size: int, modified: int}> */
+    /** @var array<string, array{body: string, type: string, size: int, modified: int, disposition: ?string}> */
     private array $objects = [];
     /** @var array<string, int> key prefix => HTTP status to fail with */
     private array $failures = [];
+    /** @var list<callable(RequestInterface, string): ?int> return a status to fail a request */
+    private array $failWhen = [];
 
     public function __construct(
         public readonly string $host,
@@ -33,8 +36,31 @@ final class FakeR2
 
     public function put(string $key, string $body = 'x', string $type = 'application/octet-stream', ?int $size = null, int $modified = 1767225600): self
     {
-        $this->objects[$key] = ['body' => $body, 'type' => $type, 'size' => $size ?? strlen($body), 'modified' => $modified];
+        $this->objects[$key] = ['body' => $body, 'type' => $type, 'size' => $size ?? strlen($body), 'modified' => $modified, 'disposition' => null];
         ksort($this->objects, SORT_STRING);
+
+        return $this;
+    }
+
+    /** @return list<string> every stored key, sorted */
+    public function keys(string $prefix = ''): array
+    {
+        return array_values(array_filter(array_keys($this->objects), static fn ($k) => str_starts_with($k, $prefix)));
+    }
+
+    /** @return array{body: string, type: string, size: int, modified: int, disposition: ?string}|null */
+    public function object(string $key): ?array
+    {
+        return $this->objects[$key] ?? null;
+    }
+
+    /**
+     * Fails matching requests: the callable gets the request and its object
+     * key and returns an HTTP status, or null to let it through.
+     */
+    public function failWhen(?callable $rule): self
+    {
+        $this->failWhen = $rule ? [$rule] : [];
 
         return $this;
     }
@@ -84,6 +110,12 @@ final class FakeR2
         if ($r->getMethod() === 'GET' && $key === '' && ($query['list-type'] ?? '') === '2') {
             return 'LIST ' . ($query['prefix'] ?? '');
         }
+        if ($r->getMethod() === 'POST' && $key === '' && array_key_exists('delete', $query)) {
+            return 'DELETEMANY ' . substr_count((string)$r->getBody(), '<Key>');
+        }
+        if ($r->getMethod() === 'PUT' && $r->hasHeader('x-amz-copy-source')) {
+            return 'COPY ' . $this->copySource($r) . ' -> ' . $key;
+        }
 
         return $r->getMethod() . ' ' . $key . ($r->getUri()->getQuery() !== '' && $key !== '' ? '?' . $r->getUri()->getQuery() : '');
     }
@@ -114,8 +146,56 @@ final class FakeR2
             }
         }
 
+        foreach ($this->failWhen as $rule) {
+            if (($status = $rule($r, $key)) !== null) {
+                return $this->error($status, $status === 403 ? 'AccessDenied' : 'InternalError');
+            }
+        }
+
         if ($r->getMethod() === 'GET' && $key === '' && ($query['list-type'] ?? '') === '2') {
             return $this->list($query);
+        }
+        if ($r->getMethod() === 'POST' && $key === '' && array_key_exists('delete', $query)) {
+            $xml = simplexml_load_string((string)$r->getBody());
+            foreach ($xml->Object as $object) {
+                unset($this->objects[(string)$object->Key]);
+            }
+
+            return new Response(200, ['Content-Type' => 'application/xml'], '<?xml version="1.0" encoding="UTF-8"?><DeleteResult/>');
+        }
+        if ($key !== '' && $r->getMethod() === 'PUT' && !isset($query['acl'])) {
+            if ($r->hasHeader('x-amz-copy-source')) {
+                $from = $this->objects[$this->copySource($r)] ?? null;
+                if ($from === null) {
+                    return $this->error(404, 'NoSuchKey');
+                }
+                if ($r->getHeaderLine('x-amz-metadata-directive') === 'REPLACE') {
+                    $from['type'] = $r->getHeaderLine('Content-Type') ?: 'application/octet-stream';
+                    $from['disposition'] = $r->getHeaderLine('Content-Disposition') ?: null;
+                }
+                $from['modified'] = time();
+                $this->objects[$key] = $from;
+                ksort($this->objects, SORT_STRING);
+
+                return new Response(200, ['Content-Type' => 'application/xml'], '<?xml version="1.0" encoding="UTF-8"?><CopyObjectResult><ETag>"x"</ETag><LastModified>'
+                    . gmdate('Y-m-d\TH:i:s.000\Z') . '</LastModified></CopyObjectResult>');
+            }
+            $body = (string)$r->getBody();
+            $this->objects[$key] = [
+                'body' => $body,
+                'type' => $r->getHeaderLine('Content-Type') ?: 'application/octet-stream',
+                'size' => strlen($body),
+                'modified' => time(),
+                'disposition' => $r->getHeaderLine('Content-Disposition') ?: null,
+            ];
+            ksort($this->objects, SORT_STRING);
+
+            return new Response(200, ['ETag' => '"' . md5($body) . '"']);
+        }
+        if ($key !== '' && $r->getMethod() === 'DELETE' && !isset($query['acl'])) {
+            unset($this->objects[$key]);
+
+            return new Response(204);
         }
         if ($key !== '' && !isset($query['acl']) && in_array($r->getMethod(), ['GET', 'HEAD'], true)) {
             $o = $this->objects[$key] ?? null;
@@ -156,8 +236,9 @@ final class FakeR2
         $entries = array_values($entries);
 
         $start = isset($q['continuation-token']) ? (int)$q['continuation-token'] : 0;
-        $page = array_slice($entries, $start, $this->pageSize);
-        $next = $start + $this->pageSize;
+        $size = min($this->pageSize, (int)($q['max-keys'] ?? 1000));
+        $page = array_slice($entries, $start, $size);
+        $next = $start + $size;
         $truncated = $next < count($entries);
 
         $e = static fn (string $s) => htmlspecialchars($s, ENT_XML1 | ENT_QUOTES, 'UTF-8');
@@ -179,6 +260,13 @@ final class FakeR2
         $xml .= '</ListBucketResult>';
 
         return new Response(200, ['Content-Type' => 'application/xml'], $xml);
+    }
+
+    private function copySource(RequestInterface $r): string
+    {
+        $source = rawurldecode(ltrim($r->getHeaderLine('x-amz-copy-source'), '/'));
+
+        return str_starts_with($source, $this->bucket . '/') ? substr($source, strlen($this->bucket) + 1) : "\0wrong-bucket";
     }
 
     private function error(int $status, string $code): Response
