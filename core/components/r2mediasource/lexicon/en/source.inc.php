@@ -8,6 +8,8 @@ $_lang['r2mediasource.source_type_desc'] = 'Navigates a public Cloudflare R2 buc
 
 // Properties
 $_lang['r2mediasource.prop.account_id_desc'] = 'Your Cloudflare account ID: 32 hexadecimal characters, shown on the R2 overview page in the Cloudflare dashboard.';
+$_lang['r2mediasource.prop.access_key_id_desc'] = 'Access Key ID of an R2 API token for this media source only. Leave it and the secret empty to use the token from the r2mediasource system settings instead.';
+$_lang['r2mediasource.prop.secret_access_key_desc'] = 'Secret Access Key of the same token. Once saved it shows as ******** and is never sent to the browser again: leave ******** to keep it, type a new one to replace it, or clear it to remove it.';
 $_lang['r2mediasource.prop.jurisdiction_desc'] = 'The jurisdiction the bucket was created in. This selects the R2 API endpoint. Choose EU or FedRAMP only if the bucket was created with that jurisdiction.';
 $_lang['r2mediasource.jurisdiction.default'] = 'Default';
 $_lang['r2mediasource.jurisdiction.eu'] = 'European Union (EU)';
@@ -30,7 +32,8 @@ $_lang['r2mediasource.err_public_url'] = 'The public URL must be an https URL wi
 $_lang['r2mediasource.err_listing_cache_ttl'] = 'The listing cache time must be a whole number of seconds from 0 to 3600.';
 $_lang['r2mediasource.err_multipart_threshold'] = 'The multipart threshold must be a whole number of megabytes, at least 5.';
 $_lang['r2mediasource.err_max_rename_objects'] = 'The folder operation limit must be a whole number, at least 1.';
-$_lang['r2mediasource.err_credentials'] = 'No usable R2 API token: enter the Access Key ID and Secret Access Key in the r2mediasource system settings, or provide them in core/config/r2mediasource.config.php or the R2_ACCESS_KEY_ID and R2_SECRET_ACCESS_KEY environment variables.';
+$_lang['r2mediasource.err_credentials'] = 'No usable R2 API token: enter the Access Key ID and Secret Access Key in this media source\'s properties or in the r2mediasource system settings, or provide them in core/config/r2mediasource.config.php or the R2_ACCESS_KEY_ID and R2_SECRET_ACCESS_KEY environment variables.';
+$_lang['r2mediasource.err_token_incomplete'] = 'Enter both the Access Key ID and the Secret Access Key, or leave both empty to use the token from the system settings.';
 $_lang['r2mediasource.err_request'] = 'The request to Cloudflare R2 failed. The MODX error log has the details.';
 $_lang['r2mediasource.err_name'] = 'Names cannot be empty, "." or "..", start or end with a space, or contain / \\ \' " < > ` or control characters.';
 $_lang['r2mediasource.err_too_many_objects'] = 'This folder holds more than [[+max]] files. R2 has no real folders, so this would mean changing every file one by one; nothing was changed. The limit is the media source\'s "max_rename_objects" property.';

@@ -3,7 +3,8 @@
  * Writes against an in-process fake of R2's S3 API (tests/lib/FakeR2.php),
  * through the media source methods the manager's processors call: folders,
  * files, uploads, renames, moves (also to a local file source), deletes,
- * folder limits, rollback, and the exact requests made.
+ * folder limits, rollback, a second R2 source on its own bucket (moves
+ * between buckets, a token per source), and the exact requests made.
  *
  * Usage (inside DDEV): php tests/write.test.php
  */
@@ -16,6 +17,7 @@ use MODX\Revolution\Sources\modFileMediaSource;
 use MODX\Revolution\Sources\modMediaSource;
 use Psr\Http\Message\RequestInterface;
 use R2MediaSource\Client\CredentialResolver;
+use R2MediaSource\Client\Credentials;
 use R2MediaSource\Sources\R2MediaSource;
 use R2MediaSource\Tests\FakeR2;
 
@@ -298,6 +300,100 @@ $s = $fresh();
 $ok($s->moveObject('docs/', '/', 'append', $localId) === false && $fake->count('COPY') === 0, 'folders are not moved between sources');
 $s = $fresh();
 $ok($s->moveObject('docs/renamed.svg', '/', 'append', 99999) === false && str_contains($errors($s), $modx->lexicon('permission_denied')), 'unknown destination source refused (no fallback to the default source)');
+
+// --- Two R2 sources, two buckets -------------------------------------------------------
+// A second source on its own bucket, without a prefix. Core loads the destination
+// of a move by ID, so both fakes sit behind a default handler that routes by bucket.
+$otherFake = (new FakeR2("{$account}.r2.cloudflarestorage.com", 'other-bucket', 1000))
+    ->put('b-only.txt', 'only in B', 'text/plain')
+    ->put('docs/', '');
+$router = static fn (RequestInterface $r, array $o = []) => (preg_match('#^/other-bucket(/|$)#', $r->getUri()->getPath()) ? $otherFake : $fake)($r, $o);
+R2MediaSource::setDefaultHttpHandler($router);
+
+$other = $modx->newObject(R2MediaSource::class);
+$other->set('name', 'R2 write test other ' . bin2hex(random_bytes(3)));
+$other->set('class_key', R2MediaSource::class);
+$other->setProperties([
+    'account_id' => $account,
+    'bucket' => 'other-bucket',
+    'prefix' => '',
+    'public_url' => 'https://other.example.com',
+], true);
+$other->save();
+$otherId = (int)$other->get('id');
+register_shutdown_function(static fn () => $modx->getObject(modMediaSource::class, $otherId)?->remove());
+
+$freshOther = static function () use ($modx, $otherId, $otherFake): R2MediaSource {
+    /** @var R2MediaSource $s */
+    $s = $modx->getObject(modMediaSource::class, $otherId);
+    $s->initialize();
+    $otherFake->reset();
+    $otherFake->failWhen(null);
+
+    return $s;
+};
+/** Fresh instances of both sources, with both request logs cleared. */
+$both = static function () use ($fresh, $freshOther, $otherFake): array {
+    $b = $freshOther();
+    $a = $fresh();
+    $otherFake->reset();
+
+    return [$a, $b];
+};
+
+[$a, $b] = $both();
+$ok($a->createObject('', 'same.txt', 'from A') !== false && $otherFake->requests === [], 'source A writes to its own bucket only' . $errors($a));
+$ok($b->createObject('', 'same.txt', 'from B') !== false, 'source B writes the same name to its bucket' . $errors($b));
+$ok($fake->object('site/same.txt')['body'] === 'from A' && $otherFake->object('same.txt')['body'] === 'from B' && $fake->object('same.txt') === null, 'same path, separate objects: A under its prefix, B at its bucket root');
+$hosts = array_unique(array_map(static fn (RequestInterface $r) => $r->getUri()->getHost() . '|' . explode('/', ltrim($r->getUri()->getPath(), '/'))[0], $otherFake->requests));
+$ok($otherFake->requests !== [] && $hosts === ["{$account}.r2.cloudflarestorage.com|other-bucket"], 'source B requests go to the account endpoint, path-style, its own bucket: ' . json_encode(array_values($hosts)));
+
+[$a, $b] = $both();
+$ok($a->getObjectUrl('same.txt') === 'https://media.example.com/site/same.txt' && $b->getObjectUrl('same.txt') === 'https://other.example.com/same.txt', 'each source builds URLs from its own public URL and prefix');
+$treeB = array_column($b->getContainerList('/'), 'text');
+$ok($treeB === ['docs', 'b-only.txt', 'same.txt'] && $fake->requests === [], 'source B lists only its own bucket: ' . json_encode($treeB));
+
+// Moves between the two R2 sources.
+[$a, $b] = $both();
+$a->createObject('', 'to-b.html', '<p>moving</p>');
+[$a, $b] = $both();
+$ok($a->moveObject('to-b.html', '/', 'append', $otherId) === true, 'move a file from A to B' . $errors($a));
+$moved = $otherFake->object('to-b.html');
+$ok($moved !== null && $moved['body'] === '<p>moving</p>' && $fake->object('site/to-b.html') === null, 'file arrived in bucket B and left bucket A');
+$ok($moved['type'] === 'text/html' && $moved['disposition'] === 'attachment', 'destination stored it with Content-Type from the name, as attachment');
+$ok($fake->count('COPY') === 0 && $otherFake->count('COPY') === 0, 'no server-side copy across buckets (the token may not reach both)');
+
+[$a, $b] = $both();
+$ok($b->moveObject('b-only.txt', 'docs/', 'append', $sourceId) === true && $fake->object('site/docs/b-only.txt')['body'] === 'only in B' && $otherFake->object('b-only.txt') === null, 'move a file from B into a folder of A' . $errors($b));
+
+[$a, $b] = $both();
+$ok($b->moveObject('same.txt', '/', 'append', $sourceId) === false && $fake->object('site/same.txt')['body'] === 'from A' && $otherFake->object('same.txt')['body'] === 'from B', 'move onto an existing file in the other bucket refused, both kept');
+
+[$a, $b] = $both();
+$otherFake->failWhen(static fn (RequestInterface $r) => $r->getMethod() === 'PUT' ? 500 : null);
+$ok($a->moveObject('same.txt', 'docs/', 'append', $otherId) === false && $fake->object('site/same.txt')['body'] === 'from A' && $otherFake->object('docs/same.txt') === null, 'failed write to the other bucket: nothing moved, original kept');
+$otherFake->failWhen(null);
+
+[$a, $b] = $both();
+$ok($a->moveObject('docs/', '/', 'append', $otherId) === false && $otherFake->requests === [] && $fake->keys('site/docs/') !== [], 'folders are not moved between R2 sources');
+
+// Each source can have its own token in the config file; one without an entry uses the settings.
+$cfgFile = sys_get_temp_dir() . '/r2ms-cfg-' . bin2hex(random_bytes(4)) . '.php';
+file_put_contents($cfgFile, '<?php return ' . var_export([
+    $sourceId => ['access_key_id' => 'KEY-FOR-A', 'secret_access_key' => 'SECRET-A'],
+    $otherId => ['access_key_id' => 'KEY-FOR-B', 'secret_access_key' => 'SECRET-B'],
+], true) . ';');
+$tmpFiles[] = $cfgFile;
+$resolver = new CredentialResolver($cfgFile, static fn () => false);
+$setting = static fn (string $k) => $modx->getOption($k);
+$credA = $resolver->resolve($sourceId, $setting);
+$credB = $resolver->resolve($otherId, $setting);
+$credC = $resolver->resolve($localId, $setting);
+$ok($credA?->accessKeyId === 'KEY-FOR-A' && $credB?->accessKeyId === 'KEY-FOR-B' && $credB->secretAccessKey() === 'SECRET-B', 'config file: each source gets its own token');
+$ok($credA->fingerprint() !== $credB->fingerprint() && $credA->origin === Credentials::SOURCE_CONFIG_FILE, 'separate tokens are told apart');
+$ok($credC?->accessKeyId === 'FAKEKEYID' && $credC->origin === Credentials::SOURCE_SETTINGS, 'a source without a config entry falls back to the settings');
+
+R2MediaSource::setDefaultHttpHandler(null);
 
 // --- Flysystem directly (core's MountManager and processors use it) -----------------------
 $s = $fresh();

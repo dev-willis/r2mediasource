@@ -82,14 +82,15 @@ ddev exec php _build/schema.generate.php        # after editing the schema
 ddev exec php tests/config.test.php     # no database: class map, properties, validation
 ddev exec php tests/manager.test.php    # dev site: manager processors, error log
 ddev exec php tests/browse.test.php     # browsing against an in-process fake R2 (tests/lib/FakeR2.php)
-ddev exec php tests/write.test.php      # uploads, folders, renames, moves, deletes against the fake
+ddev exec php tests/write.test.php      # uploads, folders, renames, moves (also between two buckets), deletes against the fake
 ```
 
 `tests/live.test.php <source id> [folder] [--write]` runs checks against a real
 bucket through a media source configured on the dev site: read-only by
 default; `--write` also uploads, renames, moves and deletes inside a new
-`r2ms-live-<random>/` folder and removes it afterwards. Put its token in
-`core/config/r2mediasource.config.php` (gitignored) rather than the database.
+`r2ms-live-<random>/` folder and removes it afterwards. Give the source its
+token in its own properties, or in `core/config/r2mediasource.config.php`
+(gitignored) to keep it out of the database.
 
 `tests/package.test.php` installs and uninstalls the built package through
 Package Management. Run it only against a disposable MODX site, never the dev
@@ -118,15 +119,28 @@ database.)
   puts file names into HTML and into single-quoted JavaScript (`onclick`)
   with incomplete escaping, and R2 keys can be written by other tools.
 - The API token is read from `core/config/r2mediasource.config.php` (by media
-  source ID), then the `R2_ACCESS_KEY_ID`/`R2_SECRET_ACCESS_KEY` environment
-  variables, then the `r2mediasource.access_key_id` and
-  `r2mediasource.secret_access_key` system settings. The config file and
-  environment keep it out of the database.
+  source ID), then the media source's own `access_key_id` and
+  `secret_access_key` properties, then the `R2_ACCESS_KEY_ID`/
+  `R2_SECRET_ACCESS_KEY` environment variables, then the
+  `r2mediasource.access_key_id` and `r2mediasource.secret_access_key` system
+  settings. The key ID and secret always come from the same place; a source
+  with only one of the two properties filled in is refused rather than falling
+  back. The config file and the properties give each source its own token;
+  the config file and environment keep it out of the database.
+- **A source's secret is never sent back to the browser.** Core sends a
+  source's properties to the edit page, and its whole row (properties
+  included) to every user with `source_view` through the media source list.
+  `R2MediaSource` shows a stored secret as `********` on the edit page, blanks
+  it in the list and when a source is duplicated (the copy needs the secret
+  entered again), and keeps the stored secret when `********` is saved back.
+  It is stored in plain text in the source's row and in MODX's cache, like
+  the settings.
 - **Settings are not secret in MODX, by design here.** Core sends every
   system setting to every logged-in manager user's browser (`MODx.config`),
   and `[[++key]]` prints any setting on the front end. Manager users can read
-  the token; it is stored in plain text. Limit the token to this site's
-  bucket so it grants nothing beyond it.
+  a token kept in the settings; it is stored in plain text. Limit each token
+  to the buckets that use it so it grants nothing beyond them, or give each
+  source its own token in its properties or the config file.
 - The settings are kept on upgrade and removed on uninstall (an uninstall
   resolver also removes them when core would restore them after a reinstall).
 - Content-Type comes from the file name, never from the browser, and

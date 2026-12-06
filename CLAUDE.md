@@ -18,13 +18,21 @@ before changing behaviour.
   with MODX core, so there's no vendor/ dir.
 - No ACL requests, no bucket-exists check on initialize, and no per-file
   HEAD requests in listings.
-- The API token lives in system settings `r2mediasource.access_key_id` and
-  `r2mediasource.secret_access_key` (text-password, area
-  `r2mediasource.credentials`). Overrides are
-  `core/config/r2mediasource.config.php` (by source id), then the
-  `R2_ACCESS_KEY_ID`/`R2_SECRET_ACCESS_KEY` env vars, then settings. The
-  user accepted that manager users can read the token, because core
-  exposes settings via `MODx.config`. Don't add encryption.
+- The API token is looked up in this order (first place with a value
+  wins; key ID and secret always come from the same place):
+  `core/config/r2mediasource.config.php` (by source id), the media
+  source's own `access_key_id`/`secret_access_key` properties (added
+  2026-12-06 so each source can have its own bucket token from the
+  manager), the `R2_ACCESS_KEY_ID`/`R2_SECRET_ACCESS_KEY` env vars, then
+  the system settings `r2mediasource.access_key_id`/`secret_access_key`
+  (text-password, area `r2mediasource.credentials`). Only one of the two
+  source properties filled in is an error, never a fallback.
+- A source's secret never goes back to the browser: `getProperties()`
+  shows `********`, `toArray()` (source list, duplicate) blanks it, and
+  `setProperties()` keeps the stored secret when `********` comes back.
+  The user accepted that tokens are stored in plain text and that manager
+  users can read the settings token (core exposes settings via
+  `MODx.config`). Don't add encryption.
 - Content-Type comes from the file extension, never the browser. HTML, SVG,
   XML and JS files are stored with `Content-Disposition: attachment`
   (configurable with `attachment_extensions`).

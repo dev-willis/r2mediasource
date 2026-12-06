@@ -9,9 +9,10 @@
  * the stored headers through the public URL, and deletes the folder again.
  * Nothing outside that folder is touched.
  *
- * Keep the token out of the database and this repository's tracked files:
- * put it in core/config/r2mediasource.config.php (gitignored), keyed by the
- * media source ID:
+ * Give the source its token in its access_key_id and secret_access_key
+ * properties, or keep it out of the database in
+ * core/config/r2mediasource.config.php (gitignored), keyed by the media
+ * source ID:
  *
  *     <?php return [2 => ['access_key_id' => '…', 'secret_access_key' => '…']];
  *

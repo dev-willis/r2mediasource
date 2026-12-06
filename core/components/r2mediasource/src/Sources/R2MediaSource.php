@@ -36,6 +36,9 @@ class R2MediaSource extends modMediaSource
     public const LEXICON_TOPIC = 'r2mediasource:source';
     /** Stop listing a folder after this many entries, rather than paging through it all. */
     public const MAX_LIST_ENTRIES = 5000;
+    /** Shown in place of a stored secret_access_key; saving it back keeps the stored secret. */
+    public const SECRET_MASK = '********';
+    private const SECRET_PROPERTY = 'secret_access_key';
     /** Largest file the manager may load into memory to view or download. */
     public const MAX_READ_BYTES = 16 * 1024 * 1024;
 
@@ -51,6 +54,8 @@ class R2MediaSource extends modMediaSource
     protected ?Credentials $credentials = null;
     /** @var callable|null */
     private $httpHandler = null;
+    /** @var callable|null used by instances without their own handler (tests only) */
+    private static $defaultHttpHandler = null;
 
     /**
      * Validates the configuration and prepares the filesystem. Makes no
@@ -76,20 +81,33 @@ class R2MediaSource extends modMediaSource
             return false;
         }
 
+        // The source's own token: both fields or neither, never half of one.
+        $sourceToken = [
+            'access_key_id' => trim((string)($properties['access_key_id'] ?? '')),
+            self::SECRET_PROPERTY => trim($this->storedSecret()),
+        ];
+        $empty = array_keys(array_filter($sourceToken, static fn (string $v) => $v === ''));
+        if (count($empty) === 1) {
+            $this->addError($empty[0], $this->xpdo->lexicon('r2mediasource.err_token_incomplete'));
+            $this->logOnce('token', 'has only one of access_key_id and secret_access_key');
+
+            return false;
+        }
+
         $xpdo = $this->xpdo;
         $this->credentials = (new CredentialResolver($this->configFilePath()))
-            ->resolve((int)$this->get('id'), static fn (string $key) => $xpdo->getOption($key, null, ''));
+            ->resolve((int)$this->get('id'), static fn (string $key) => $xpdo->getOption($key, null, ''), $sourceToken);
         if ($this->credentials === null) {
             // URLs still work (config is set); only bucket access is impossible.
             $this->addError('credentials', $this->xpdo->lexicon('r2mediasource.err_credentials'));
-            $this->logOnce('credentials', 'has no usable R2 API token (config file, environment or r2mediasource settings)');
+            $this->logOnce('credentials', 'has no usable R2 API token (config file, source properties, environment or r2mediasource settings)');
 
             return false;
         }
 
         $config = $this->config;
         $credentials = $this->credentials;
-        $handler = $this->httpHandler;
+        $handler = $this->httpHandler ?? self::$defaultHttpHandler;
         $this->loadFlySystem(new R2Adapter(
             static fn () => ClientFactory::get($config, $credentials, $handler),
             $config->bucket,
@@ -107,6 +125,90 @@ class R2MediaSource extends modMediaSource
     public function setHttpHandler(?callable $handler): void
     {
         $this->httpHandler = $handler;
+    }
+
+    /**
+     * Replaces the HTTP layer for every instance that has no handler of its
+     * own, including ones core loads by ID, such as the destination of a
+     * move to another media source. For tests; never set in production.
+     */
+    public static function setDefaultHttpHandler(?callable $handler): void
+    {
+        self::$defaultHttpHandler = $handler;
+    }
+
+    /**
+     * As core's, but a stored secret_access_key is replaced with SECRET_MASK.
+     * Core sends these to the browser (the media source edit page) and builds
+     * getPropertyList() from them; this class reads the secret through
+     * storedSecret() instead.
+     *
+     * @param bool $parsed
+     * @return array
+     */
+    public function getProperties($parsed = false)
+    {
+        $properties = parent::getProperties($parsed);
+        if (isset($properties[self::SECRET_PROPERTY]) && is_array($properties[self::SECRET_PROPERTY])) {
+            $properties[self::SECRET_PROPERTY]['value'] = $this->storedSecret() !== '' ? self::SECRET_MASK : '';
+        }
+
+        return $properties;
+    }
+
+    /**
+     * As core's, but SECRET_MASK coming back from the edit page keeps the
+     * stored secret instead of replacing it. A new value replaces it; an empty
+     * one removes it.
+     *
+     * @param array|string $properties
+     * @param bool $merge
+     * @return bool
+     */
+    public function setProperties($properties, $merge = false)
+    {
+        $stored = $this->storedSecret();
+        $set = parent::setProperties($properties, $merge);
+        $current = $this->get('properties');
+        if (is_array($current) && ($current[self::SECRET_PROPERTY]['value'] ?? null) === self::SECRET_MASK) {
+            if ($stored !== '') {
+                $current[self::SECRET_PROPERTY]['value'] = $stored;
+            } else {
+                unset($current[self::SECRET_PROPERTY]);
+            }
+            $this->set('properties', $current);
+        }
+
+        return $set;
+    }
+
+    /**
+     * As core's, but secret_access_key is emptied unless raw values are asked
+     * for. Core sends toArray() to the browser in the media source list (any
+     * user with source_view) and copies it when duplicating a source, which
+     * therefore never carries the secret. Raw values (xPDO's object cache)
+     * are left alone.
+     */
+    public function toArray($keyPrefix = '', $rawValues = false, $excludeLazy = false, $includeRelated = false)
+    {
+        $array = parent::toArray($keyPrefix, $rawValues, $excludeLazy, $includeRelated);
+        $key = $keyPrefix . 'properties';
+        if (!$rawValues && isset($array[$key][self::SECRET_PROPERTY]) && is_array($array[$key][self::SECRET_PROPERTY])) {
+            $array[$key][self::SECRET_PROPERTY]['value'] = '';
+        }
+
+        return $array;
+    }
+
+    /**
+     * The stored secret_access_key, unparsed; '' if there is none.
+     */
+    private function storedSecret(): string
+    {
+        $properties = $this->get('properties');
+        $value = is_array($properties) ? ($properties[self::SECRET_PROPERTY]['value'] ?? '') : '';
+
+        return is_string($value) && $value !== self::SECRET_MASK ? $value : '';
     }
 
     public function getConfig(): ?SourceConfig
@@ -1318,6 +1420,8 @@ class R2MediaSource extends modMediaSource
 
         return [
             'account_id' => $own('account_id', 'textfield', ''),
+            'access_key_id' => $own('access_key_id', 'textfield', ''),
+            'secret_access_key' => $own('secret_access_key', 'textfield', ''),
             'jurisdiction' => $own('jurisdiction', 'list', 'default', [
                 ['name' => 'r2mediasource.jurisdiction.default', 'value' => 'default'],
                 ['name' => 'r2mediasource.jurisdiction.eu', 'value' => 'eu'],

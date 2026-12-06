@@ -11,6 +11,7 @@ namespace R2MediaSource\Client;
 final class Credentials
 {
     public const SOURCE_CONFIG_FILE = 'config file';
+    public const SOURCE_PROPERTIES = 'media source properties';
     public const SOURCE_ENVIRONMENT = 'environment';
     public const SOURCE_SETTINGS = 'system settings';
 

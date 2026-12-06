@@ -1,7 +1,7 @@
 <?php
 /**
  * Database-free checks: class map registration, property definitions, lexicon
- * coverage and SourceConfig validation.
+ * coverage, SourceConfig validation and the API token lookup order.
  *
  * Usage (inside DDEV): php tests/config.test.php
  */
@@ -28,7 +28,7 @@ $ok($obj instanceof $cls, 'newObject() builds it via class_key');
 $ok($obj instanceof R2MediaSource\Sources\mysql\R2MediaSource, 'platform map class used');
 $props = $obj->getDefaultProperties();
 foreach ($props as $k => $p) { if ($p['name'] !== $k || !isset($p['type'], $p['lexicon'])) $ok(false, "property $k shape"); }
-$ok(!isset($props['access_key_id']) && !isset($props['secret_access_key']), 'API token is not a media source property (it is a system setting)');
+$ok(($props['access_key_id']['value'] ?? null) === '' && ($props['secret_access_key']['value'] ?? null) === '', 'token properties exist, empty by default (system settings used then)');
 $settings = require $repo . '_build/data/settings.php';
 $ok(array_keys($settings) === [R2MediaSource\Client\CredentialResolver::SETTING_ACCESS_KEY_ID, R2MediaSource\Client\CredentialResolver::SETTING_SECRET_ACCESS_KEY], 'packaged settings match the keys the resolver reads');
 $ok(array_unique(array_column($settings, 'xtype')) === ['text-password'], 'token settings are password fields');
@@ -78,4 +78,24 @@ $ok(true, 'bad inputs rejected (' . array_sum(array_map('count', $bad)) . ' case
 try { C::fromProperties(['secret_access_key' => 'SuperSecret']); } catch (E $e) { $ok(!str_contains($e->getMessage(), 'SuperSecret'), 'exception message carries no values'); }
 $t = C::fromProperties(['account_id' => ' ' . str_repeat('AB', 16) . "\n", 'bucket' => " my-bucket \n", 'prefix' => ' a/b '] + $good);
 $ok($t->accountId === str_repeat('ab', 16) && $t->bucket === 'my-bucket' && $t->prefix === 'a/b/', 'outer whitespace trimmed, account id lower-cased');
+// Token lookup order: config file (by source ID), source properties, environment, settings.
+// A place with either value is used even if incomplete: never half from one place, half from another.
+use R2MediaSource\Client\CredentialResolver as R;
+use R2MediaSource\Client\Credentials as T;
+$cfg = sys_get_temp_dir() . '/r2ms-cfgtest-' . bin2hex(random_bytes(4)) . '.php';
+file_put_contents($cfg, "<?php return [7 => ['access_key_id' => 'FILE-KEY', 'secret_access_key' => 'FILE-SECRET']];");
+$env = ['R2_ACCESS_KEY_ID' => 'ENV-KEY', 'R2_SECRET_ACCESS_KEY' => 'ENV-SECRET'];
+$settings = static fn (string $k) => ['r2mediasource.access_key_id' => 'SET-KEY', 'r2mediasource.secret_access_key' => 'SET-SECRET'][$k] ?? '';
+$props = ['access_key_id' => 'PROP-KEY', 'secret_access_key' => 'PROP-SECRET'];
+$withEnv = new R($cfg, static fn (string $n) => $env[$n] ?? false);
+$noEnv = new R($cfg, static fn () => false);
+$from = static fn (?T $t) => $t ? $t->accessKeyId . '@' . $t->origin : 'none';
+$ok($from($withEnv->resolve(7, $settings, $props)) === 'FILE-KEY@' . T::SOURCE_CONFIG_FILE, 'config file entry first');
+$ok($from($withEnv->resolve(8, $settings, $props)) === 'PROP-KEY@' . T::SOURCE_PROPERTIES, 'then the source properties');
+$ok($from($withEnv->resolve(8, $settings, [])) === 'ENV-KEY@' . T::SOURCE_ENVIRONMENT, 'then the environment');
+$ok($from($noEnv->resolve(8, $settings, ['access_key_id' => ' ', 'secret_access_key' => ''])) === 'SET-KEY@' . T::SOURCE_SETTINGS, 'then the settings (blank properties count as empty)');
+$ok($withEnv->resolve(8, $settings, ['access_key_id' => 'PROP-KEY']) === null, 'properties with only a key ID: no token, no fallback');
+$ok($withEnv->resolve(8, $settings, ['access_key_id' => 'PROP-KEY', 'secret_access_key' => "bad secret\n"]) === null, 'unusable property values: no token, no fallback');
+$ok($noEnv->resolve(8, $settings, ['access_key_id' => " PROP-KEY\n", 'secret_access_key' => ' PROP-SECRET '])?->secretAccessKey() === 'PROP-SECRET', 'pasted property values trimmed');
+unlink($cfg);
 echo $fail ? "\n$fail FAILED\n" : "\nALL PASSED\n"; exit($fail ? 1 : 0);

@@ -1,5 +1,16 @@
 Changelog for R2MediaSource
 
+Unreleased
+====================================
+- Each media source can have its own R2 API token, in its new
+  access_key_id and secret_access_key properties. Lookup order: config
+  file, source properties, environment, system settings. A source with
+  only one of the two properties filled in is refused instead of falling
+  back to another token
+- A source's secret is never sent back to the browser: the edit page shows
+  ********, the media source list and duplicated sources leave it out, and
+  saving ******** back keeps the stored secret
+
 R2MediaSource 0.3.0-dev
 ====================================
 - Uploads (streamed from disk, not loaded into memory), new folders

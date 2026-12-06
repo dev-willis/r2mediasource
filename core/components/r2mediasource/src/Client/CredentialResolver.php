@@ -9,15 +9,18 @@ namespace R2MediaSource\Client;
  *  1. the config file (core/config/r2mediasource.config.php), entry for this
  *     media source's ID:
  *         return [12 => ['access_key_id' => '…', 'secret_access_key' => '…']];
- *  2. the environment variables R2_ACCESS_KEY_ID and R2_SECRET_ACCESS_KEY
- *  3. the system settings r2mediasource.access_key_id and
+ *  2. the media source's own access_key_id and secret_access_key properties
+ *  3. the environment variables R2_ACCESS_KEY_ID and R2_SECRET_ACCESS_KEY
+ *  4. the system settings r2mediasource.access_key_id and
  *     r2mediasource.secret_access_key (context settings of the same keys
  *     override them, as for any setting)
  *
- * The config file and environment let a server keep the token out of the
- * database entirely, and give each media source its own token (config file).
- * On hosts without either (such as MODX Cloud), the settings are the normal
- * place.
+ * The config file and the properties give each media source its own token;
+ * the environment and settings are shared by all of them. The config file
+ * and environment keep the token out of the database entirely.
+ *
+ * A place that has either value is used, even if the other is missing or
+ * invalid: the result is then null, never a token from a later place.
  */
 final class CredentialResolver
 {
@@ -42,12 +45,19 @@ final class CredentialResolver
 
     /**
      * @param callable(string): mixed $getSetting reads a MODX setting by key, e.g. $modx->getOption(...)
+     * @param array{access_key_id?: mixed, secret_access_key?: mixed} $sourceToken the media source's own token properties
      */
-    public function resolve(int $sourceId, callable $getSetting): ?Credentials
+    public function resolve(int $sourceId, callable $getSetting, array $sourceToken = []): ?Credentials
     {
         $file = $this->readConfigFile();
         if (isset($file[$sourceId]) && is_array($file[$sourceId])) {
             return self::make($file[$sourceId]['access_key_id'] ?? null, $file[$sourceId]['secret_access_key'] ?? null, Credentials::SOURCE_CONFIG_FILE);
+        }
+
+        $propKey = $sourceToken['access_key_id'] ?? '';
+        $propSecret = $sourceToken['secret_access_key'] ?? '';
+        if (!self::isBlank($propKey) || !self::isBlank($propSecret)) {
+            return self::make($propKey, $propSecret, Credentials::SOURCE_PROPERTIES);
         }
 
         $getenv = $this->getenv ?? static fn (string $name) => getenv($name);
@@ -79,6 +89,11 @@ final class CredentialResolver
         }
 
         return new Credentials($key, $secret, $origin);
+    }
+
+    private static function isBlank(mixed $value): bool
+    {
+        return $value === null || (is_scalar($value) && trim((string)$value) === '');
     }
 
     /**
