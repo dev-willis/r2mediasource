@@ -18,8 +18,7 @@
   was lost was wrong: DDEV had just been stopped. If the database looks
   empty, check `ddev describe` and start DDEV before assuming data loss.
 - **Last full results:** 27/41/48/95 checks (config/manager/browse/write), all passing, on 2026-12-06
-- **No git remote is configured,** so commits are local only. Ask the user
-  for the remote URL before pushing.
+- **Remote:** private GitHub repo https://github.com/dev-willis/r2mediasource
 
 ## Uncommitted work (2026-12-06)
 
