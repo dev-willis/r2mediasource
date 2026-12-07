@@ -23,7 +23,7 @@ set_time_limit(0);
 
 const PKG_NAME = 'R2MediaSource';
 const PKG_NAME_LOWER = 'r2mediasource';
-const PKG_VERSION = '0.3.0';
+const PKG_VERSION = '0.4.0';
 const PKG_RELEASE = 'dev';
 
 $root = dirname(__DIR__) . '/';

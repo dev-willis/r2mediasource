@@ -1,4 +1,4 @@
-# Handoff: where things stand (2026-11-29)
+# Handoff: where things stand (2026-12-06)
 
 ## Milestones
 
@@ -6,67 +6,60 @@
 |---|---|---|
 | 1 | Skeleton: register the media source type | committed `e47ab48` |
 | 2 | R2 client, token settings, read-only browsing | committed `2ae8147` |
-| 3 | Writes: upload, folders, edit, rename, move (incl. cross-source), delete | committed ("Milestone 3: …"), tested against the fake only |
-| 4 | Content-type policy | mostly pulled into M3; the remaining piece (checking that contents match the extension) is proposed to fold into M5 |
-| 5 | Listing cache, image transforms/previews, multipart uploads | not started |
+| 3 | Writes: upload, folders, edit, rename, move (incl. cross-source), delete | committed `1536bbb` |
+| – | Per-source API tokens, two-bucket tests, first live test | committed `b1e4e12` |
+| 4 | Content-type policy | done: headers in M3, the content check in M5 |
+| 5 | Listing cache, image transforms, multipart uploads and copies, content check | committed ("Milestone 5: …"); design in `design/M5.md` |
 | 6 | Build, docs, tests polish, release | not started |
 
 ## Environment
 
-- **The DDEV database is intact** (checked 2026-12-05: `db` and `pkgtest`
-  both present, `admin` user exists). The 2026-11-29 note that the volume
-  was lost was wrong: DDEV had just been stopped. If the database looks
-  empty, check `ddev describe` and start DDEV before assuming data loss.
-- **Last full results:** 27/41/48/95 checks (config/manager/browse/write), all passing, on 2026-12-06
+- **The DDEV database is intact.** If it looks empty, run `ddev describe`
+  and start DDEV before assuming data loss (DDEV being stopped was the cause
+  once before).
+- **Last full results (2026-12-06):** 35/41/61/140 checks
+  (config/manager/browse/write), all passing; `live.test.php 81 r2ms-test
+  --write` passing, including a 12 MiB multipart upload.
 - **Remote:** private GitHub repo https://github.com/dev-willis/r2mediasource
-
-## Uncommitted work (2026-12-06)
-
-- `write.test.php`: a second R2 source on its own fake bucket (moves between
-  buckets, token per source). Needed `R2MediaSource::setDefaultHttpHandler()`
-  (tests only), because core loads a move's destination source by ID.
-- Each media source can have its own token in its properties (the user's
-  request). Secret masked on the edit page, blanked in `toArray()`, kept when
-  `********` is saved back. Tests in `manager.test.php` (through the real
-  edit controller and Source/Update, GetList, Duplicate) and
-  `config.test.php` (lookup order). Docs updated. `package.test.php` not
-  re-run.
-- Test gotcha: core's `modError` keeps a failure from earlier calls in the
-  same PHP process, and the next processor returns it. Call
-  `$modx->error->reset()` before running a processor in a test script.
+- **Live test source:** media source 81 "r2 test" (bucket
+  `r2mediasource-test`, prefix `r2ms-test`, r2.dev public URL, token in the
+  source's own properties).
 
 ## Open items, in order
 
-1. **Live test on real R2: passed 2026-12-06** (`live.test.php 81` and
-   `--write`), with media source 81 "r2 test" (prefix `r2ms-test`, r2.dev
-   public URL, token in the source's own properties). This confirmed that R2
-   accepts the SDK's DeleteObjects checksum header, our CopySource
-   encoding, streamed PutObject, and the public-URL Content-Type and
-   attachment headers. Not covered: moves between two real buckets (needs
-   a second bucket and token). The live test prints harmless
-   `session_regenerate_id()` warnings from `addSessionContext()` in the CLI.
-2. **Click through the manager** in a browser. Writes have only been tested
-   via the source methods.
-3. **M5 design.** Write a short design doc first, covering:
-   - listing cache and invalidation after writes
-   - multipart uploads above 5 GiB, and cleaning up aborted uploads
-   - how image previews and transforms reach the public domain
+1. **Transforms live test.** David connects a custom domain to the test
+   bucket and turns on Image Transformations for its zone. Then set source
+   81's public URL to that domain, turn `image_transform` on, and check
+   thumbnails in the manager (and add a check to `live.test.php` that a
+   `/cdn-cgi/image/` URL returns 200 with an image Content-Type).
+2. **Moves between two real buckets** (T-044): needs a second bucket and
+   token. Covered against the fake only.
+3. **Copies over 5 GiB** are tested against the fake only (a live test would
+   need a > 5 GiB object).
+4. **M6** (T-043): build the package, re-run `tests/package.test.php` in
+   `.pkgtest/` (not run since M3), docs and release polish.
 
-   The user asked about the `google/elephant-goldfish-model` (EGM) plugin.
-   The recommendation was to try it on the M5 design doc before
-   implementing. It is not installed. If wanted, the user runs
-   `claude plugin marketplace add google/elephant-goldfish-model`, then
-   `claude plugin install egm@egm`, then starts a new session.
-4. M6: build, docs and release polish. An EGM drift report of the README
-   against the code might help here.
+## Test gotchas
+
+- core's `modError` keeps a failure from earlier calls in the same PHP
+  process, and the next processor returns it. Call `$modx->error->reset()`
+  before running a processor in a test script.
+- `setProperties($props, true)` (core) drops values equal to the default,
+  and if nothing is left it empties every property. In tests, change a
+  property to a non-default value, or pass another non-default one with it.
+- The listing cache lives in the MODX file cache and survives between test
+  runs. Tests that count requests set `listing_cache_ttl` to 0; the cache
+  tests start with a write so nothing from an earlier run can be read.
+- The live test prints harmless `session_regenerate_id()` warnings from
+  `addSessionContext()` in the CLI.
 
 ## Known limitations (documented)
 
 - 5000-entry listing cap
 - 16 MB read limit for the manager editor
-- 5 GB limit on single-request upload and copy (multipart is M5)
-- no listing cache yet
-- no content sniffing
+- writes by other tools show after `listing_cache_ttl` or Clear Cache
+- content check covers image extensions only, at upload, create and edit
+- SVG image TVs have no preview
 - setVisibility is refused (R2 has no per-object ACLs)
 
 ## Gotchas learned

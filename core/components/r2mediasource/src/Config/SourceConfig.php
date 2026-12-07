@@ -2,6 +2,8 @@
 
 namespace R2MediaSource\Config;
 
+use R2MediaSource\Support\PathGuard;
+
 /**
  * Validated, normalized, immutable settings of one R2 media source.
  *
@@ -75,6 +77,12 @@ final class SourceConfig
             $errors['public_url'] = 'r2mediasource.err_public_url';
         }
 
+        $imageTransform = self::toBool($p['image_transform'] ?? false);
+        if ($imageTransform && $publicUrl !== null && self::isR2DevUrl($publicUrl)) {
+            // Image Transformations run on a Cloudflare zone; r2.dev is not one.
+            $errors['image_transform'] = 'r2mediasource.err_image_transform_r2dev';
+        }
+
         $ttl = self::toInt($p['listing_cache_ttl'] ?? self::DEFAULT_LISTING_CACHE_TTL);
         if ($ttl === null || $ttl < 0 || $ttl > self::MAX_LISTING_CACHE_TTL) {
             $errors['listing_cache_ttl'] = 'r2mediasource.err_listing_cache_ttl';
@@ -100,7 +108,7 @@ final class SourceConfig
             bucket: $bucket,
             prefix: $prefix,
             publicUrl: $publicUrl,
-            imageTransform: self::toBool($p['image_transform'] ?? false),
+            imageTransform: $imageTransform,
             listingCacheTtl: $ttl,
             multipartThresholdBytes: $threshold * 1024 * 1024,
             maxRenameObjects: $maxRename,
@@ -113,6 +121,30 @@ final class SourceConfig
     public function endpoint(): string
     {
         return $this->jurisdiction->endpoint($this->accountId);
+    }
+
+    /**
+     * A Cloudflare Image Transformations URL for an object, resized to fit
+     * within $width x $height (never enlarged), in the best format the browser
+     * accepts. The options are built here from integers only.
+     *
+     * @param string $path object path relative to the media source root
+     */
+    public function transformUrl(string $path, int $width, int $height): string
+    {
+        $parts = parse_url($this->publicUrl);
+        $origin = 'https://' . $parts['host'] . (isset($parts['port']) ? ':' . $parts['port'] : '');
+        $options = 'width=' . max(1, $width) . ',height=' . max(1, $height) . ',fit=scale-down,format=auto';
+        $source = ltrim($parts['path'] ?? '/', '/') . PathGuard::encodeForUrl($this->prefix . $path);
+
+        return $origin . '/cdn-cgi/image/' . $options . '/' . $source;
+    }
+
+    public static function isR2DevUrl(string $url): bool
+    {
+        $host = strtolower((string)parse_url($url, PHP_URL_HOST));
+
+        return $host === 'r2.dev' || str_ends_with($host, '.r2.dev');
     }
 
     /**

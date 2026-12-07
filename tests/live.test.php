@@ -143,6 +143,26 @@ if ($write) {
     $s = $fresh();
     $ok(($s->getObjectContents("{$dir}/page.html")['content'] ?? '') === '<p>updated</p>', 'read back the update');
 
+    // Multipart: 12 MiB with a 5 MB threshold (in memory only; the source is not saved).
+    $bigTmp = tempnam(sys_get_temp_dir(), 'r2ms');
+    file_put_contents($bigTmp, str_repeat('0123456789abcdef', 12 * 1024 * 1024 / 16));
+    $modx->setOption('upload_maxsize', 64 * 1024 * 1024);
+    $s = $modx->getObject(modMediaSource::class, $sourceId);
+    $s->setProperties(['multipart_threshold' => 5], true);
+    $s->setHttpHandler($counting);
+    $s->initialize();
+    $requests = [];
+    $ok($s->uploadObjectsToContainer($dir, [['name' => 'big.html', 'tmp_name' => $bigTmp, 'error' => 0, 'type' => 'image/png']]), 'multipart upload of 12 MiB: ' . json_encode($s->getErrors()));
+    $posts = count(array_filter($requests, static fn ($r) => str_starts_with($r, 'POST ')));
+    $puts = count(array_filter($requests, static fn ($r) => str_starts_with($r, 'PUT ')));
+    $ok($posts === 2 && $puts === 2, "multipart: start + 2 parts + complete ({$posts} POST, {$puts} PUT)");
+    $h = $headers((string)$s->getObjectUrl("{$dir}/big.html"));
+    $ok(str_contains($h['status'], ' 200') && ($h['content-length'] ?? '') === (string)filesize($bigTmp), 'public URL: multipart object complete: ' . ($h['content-length'] ?? '-') . ' bytes');
+    $ok(str_starts_with($h['content-type'] ?? '', 'text/html') && str_starts_with($h['content-disposition'] ?? '', 'attachment'), 'multipart object has the file name\'s headers: ' . json_encode([$h['content-type'] ?? null, $h['content-disposition'] ?? null]));
+    @unlink($bigTmp);
+    $s = $fresh();
+    $ok($s->removeObject("{$dir}/big.html"), 'delete the multipart object: ' . json_encode($s->getErrors()));
+
     $h = $headers((string)$s->getObjectUrl("{$dir}/upload.txt"));
     $ok(str_contains($h['status'], ' 200') && str_starts_with($h['content-type'] ?? '', 'text/plain'), 'public URL: upload stored as text/plain, not the browser\'s type: ' . ($h['content-type'] ?? '-'));
     $h = $headers((string)$s->getObjectUrl("{$dir}/page.html"));

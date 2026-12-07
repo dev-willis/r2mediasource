@@ -4,6 +4,10 @@ namespace R2MediaSource\Flysystem;
 
 use Aws\CommandInterface;
 use Aws\CommandPool;
+use Aws\Exception\MultipartUploadException;
+use Aws\Result;
+use Aws\S3\MultipartCopy;
+use Aws\S3\MultipartUploader;
 use Aws\S3\S3ClientInterface;
 use Closure;
 use InvalidArgumentException;
@@ -26,6 +30,7 @@ use League\Flysystem\Visibility;
 use League\MimeTypeDetection\ExtensionMimeTypeDetector;
 use League\MimeTypeDetection\MimeTypeDetector;
 use R2MediaSource\Support\ErrorDescriber;
+use R2MediaSource\Support\ListingCache;
 use R2MediaSource\Support\PathGuard;
 use Throwable;
 
@@ -46,6 +51,11 @@ use Throwable;
  *    folder moves and deletes are capped at $maxObjects and never leave a
  *    folder half moved: everything is copied first, copies are rolled back
  *    if any copy fails, and only then are the originals deleted
+ *  - folder listings can be kept between requests (ListingCache); every
+ *    write, successful or not, makes the bucket's cached listings stale
+ *  - uploads above $multipartThreshold and copies above 5 GiB are multipart,
+ *    with equal part sizes (R2 requires it); a failed multipart upload is
+ *    aborted so no parts are left behind
  *
  * Core MODX processors call the Flysystem API directly, bypassing the media
  * source class, so these rules must hold here and not only in R2MediaSource.
@@ -58,6 +68,16 @@ final class R2Adapter implements FilesystemAdapter
     public const MAX_KEY_BYTES = 1024;
     /** Largest object a single PutObject or CopyObject can handle. */
     public const MAX_SINGLE_PART_BYTES = 5 * 1024 * 1024 * 1024;
+    /** Largest object R2 stores (multipart): 5 TiB less 5 GiB, i.e. about 4.995 TiB. */
+    public const MAX_OBJECT_BYTES = 5 * 1024 * 1024 * 1024 * 1024 - 5 * 1024 * 1024 * 1024;
+    /** Smallest part size used for multipart uploads (R2's own minimum is 5 MiB). */
+    public const MIN_UPLOAD_PART_BYTES = 8 * 1024 * 1024;
+    /** Part size for multipart copies: copied inside R2, so fewer, larger parts. */
+    public const COPY_PART_BYTES = 512 * 1024 * 1024;
+    /** R2 allows at most 10,000 parts per multipart upload. */
+    public const MAX_PARTS = 10000;
+    /** Parallel parts in a multipart upload or copy. */
+    private const PART_CONCURRENCY = 3;
     /** Parallel requests for folder copies and deletes. */
     private const CONCURRENCY = 8;
     /** DeleteObjects takes at most 1000 keys. */
@@ -80,6 +100,9 @@ final class R2Adapter implements FilesystemAdapter
      * @param list<string> $attachmentExtensions extensions stored with
      *        "Content-Disposition: attachment"
      * @param int $maxObjects most objects a folder move or delete may touch
+     * @param ListingCache|null $listingCache keeps folder listings between
+     *        requests; invalidated by every write
+     * @param int $multipartThreshold uploads larger than this many bytes are multipart
      */
     public function __construct(
         private readonly Closure $clientFactory,
@@ -88,6 +111,8 @@ final class R2Adapter implements FilesystemAdapter
         ?MimeTypeDetector $mimeTypes = null,
         array $attachmentExtensions = [],
         private readonly int $maxObjects = 1000,
+        private readonly ?ListingCache $listingCache = null,
+        private readonly int $multipartThreshold = self::MAX_SINGLE_PART_BYTES,
     ) {
         $this->prefixer = new PathPrefixer($prefix);
         $this->attachmentExtensions = array_fill_keys(array_map('strtolower', $attachmentExtensions), true);
@@ -196,6 +221,57 @@ final class R2Adapter implements FilesystemAdapter
         }
     }
 
+    /**
+     * The folders and files directly in a folder, at most $max of them, from
+     * the listing cache or one ListObjectsV2 request per 1000 entries. Not part
+     * of Flysystem: the media source uses it for the manager's tree and grid.
+     * Sizes and dates go into this request's metadata memory either way.
+     *
+     * @return array{0: list<DirectoryAttributes|FileAttributes>, 1: bool} entries and whether there were more than $max
+     */
+    public function listFolder(string $path, int $max): array
+    {
+        try {
+            $relative = PathGuard::normalize($path);
+        } catch (InvalidArgumentException $e) {
+            throw new UnableToReadFile('Invalid path: ' . $e->getMessage(), 0, $e);
+        }
+        $prefix = $relative === '' ? $this->prefixer->prefixPath('') : $this->prefixer->prefixDirectoryPath($relative);
+
+        $cached = $this->listingCache?->get($prefix);
+        if (is_array($cached) && isset($cached['entries'], $cached['truncated']) && is_array($cached['entries'])) {
+            $entries = [];
+            foreach ($cached['entries'] as $e) {
+                if (($e[0] ?? null) === 'd') {
+                    $entries[] = new DirectoryAttributes((string)$e[1]);
+                } elseif (($e[0] ?? null) === 'f') {
+                    $file = (string)$e[1];
+                    $this->remember($file, ['size' => $e[2], 'lastModified' => $e[3], 'mimeType' => null, 'complete' => false]);
+                    $entries[] = new FileAttributes($file, $e[2], null, $e[3]);
+                }
+            }
+
+            return [$entries, (bool)$cached['truncated']];
+        }
+
+        $entries = $stored = [];
+        $truncated = false;
+        foreach ($this->listContents($relative, false) as $item) {
+            if (count($entries) >= $max) {
+                // Only now is it known that there is more; later pages are never fetched.
+                $truncated = true;
+                break;
+            }
+            $entries[] = $item;
+            $stored[] = $item instanceof FileAttributes
+                ? ['f', $item->path(), $item->fileSize(), $item->lastModified()]
+                : ['d', $item->path()];
+        }
+        $this->listingCache?->put($prefix, ['entries' => $stored, 'truncated' => $truncated]);
+
+        return [$entries, $truncated];
+    }
+
     public function write(string $path, string $contents, Config $config): void
     {
         $this->put($path, $contents);
@@ -217,9 +293,10 @@ final class R2Adapter implements FilesystemAdapter
         try {
             $key = $this->fileKey($path);
             $this->client()->deleteObject(['Bucket' => $this->bucket, 'Key' => $key]);
-            $this->forget();
         } catch (Throwable $e) {
             throw UnableToDeleteFile::atLocation($path, ErrorDescriber::describe($e), $e);
+        } finally {
+            $this->forget();
         }
     }
 
@@ -230,8 +307,8 @@ final class R2Adapter implements FilesystemAdapter
     public function deleteDirectory(string $path): void
     {
         try {
-            $keys = $this->keysUnder($this->dirKey($path));
-            $this->deleteKeys($keys);
+            $objects = $this->keysUnder($this->dirKey($path));
+            $this->deleteKeys(array_column($objects, 0));
         } catch (TooManyObjects $e) {
             throw $e;
         } catch (Throwable $e) {
@@ -250,9 +327,10 @@ final class R2Adapter implements FilesystemAdapter
         try {
             $key = $this->dirKey($path, true);
             $this->client()->putObject(['Bucket' => $this->bucket, 'Key' => $key, 'Body' => '']);
-            $this->forget();
         } catch (Throwable $e) {
             throw UnableToCreateDirectory::atLocation($path, ErrorDescriber::describe($e));
+        } finally {
+            $this->forget();
         }
     }
 
@@ -274,7 +352,7 @@ final class R2Adapter implements FilesystemAdapter
             if ($from === $to) {
                 return;
             }
-            $this->client()->copyObject($this->copyArgs($from, $to));
+            $this->copyKey($from, $to, $this->knownSize($source));
             $this->client()->deleteObject(['Bucket' => $this->bucket, 'Key' => $from]);
         } catch (Throwable $e) {
             throw UnableToMoveFile::fromLocationTo($source, $destination, $e instanceof InvalidArgumentException ? $e : new \RuntimeException(ErrorDescriber::describe($e), 0, $e));
@@ -289,7 +367,7 @@ final class R2Adapter implements FilesystemAdapter
             $from = $this->fileKey($source);
             $to = $this->fileKey($destination, true);
             if ($from !== $to) {
-                $this->client()->copyObject($this->copyArgs($from, $to));
+                $this->copyKey($from, $to, $this->knownSize($source));
             }
         } catch (Throwable $e) {
             throw UnableToCopyFile::fromLocationTo($source, $destination, $e instanceof InvalidArgumentException ? $e : new \RuntimeException(ErrorDescriber::describe($e), 0, $e));
@@ -335,28 +413,33 @@ final class R2Adapter implements FilesystemAdapter
             if (str_starts_with($to, $from)) {
                 throw new InvalidArgumentException('A folder cannot be moved into itself.');
             }
-            $keys = $this->keysUnder($from);
-            if ($keys === []) {
+            $objects = $this->keysUnder($from);
+            if ($objects === []) {
                 throw new InvalidArgumentException('The folder does not exist.');
             }
             if ($this->directoryExists($destination)) {
                 throw new InvalidArgumentException('The destination folder already exists.');
             }
-            $targets = [];
-            foreach ($keys as $key) {
+            $keys = $small = $large = [];
+            foreach ($objects as [$key, $size]) {
                 $target = $to . substr($key, strlen($from));
                 if (strlen($target) > self::MAX_KEY_BYTES) {
                     throw new InvalidArgumentException('A path in the destination would be longer than R2 allows.');
                 }
-                $targets[$key] = $target;
+                $keys[] = $key;
+                if ($size > self::MAX_SINGLE_PART_BYTES) {
+                    $large[] = [$key, $target, $size];
+                } else {
+                    $small[] = [$key, $target];
+                }
             }
 
             $client = $this->client();
             $copied = [];
             $failure = null;
-            $destinations = array_values($targets);
+            $destinations = array_column($small, 1);
             // CommandPool numbers commands in the order they are yielded.
-            $pool = new CommandPool($client, $this->copyCommands($targets), [
+            $pool = new CommandPool($client, $this->copyCommands($small), [
                 'concurrency' => self::CONCURRENCY,
                 'fulfilled' => static function ($result, int $index) use (&$copied, $destinations): void {
                     $copied[] = $destinations[$index];
@@ -366,6 +449,16 @@ final class R2Adapter implements FilesystemAdapter
                 },
             ]);
             $pool->promise()->wait();
+            // Objects over 5 GiB, one after the other (each copies its parts in parallel).
+            foreach ($failure === null ? $large : [] as [$key, $target, $size]) {
+                try {
+                    $this->multipartCopy($key, $target, $size);
+                    $copied[] = $target;
+                } catch (Throwable $e) {
+                    $failure = $e;
+                    break;
+                }
+            }
             if ($failure !== null) {
                 try {
                     $this->deleteKeys($copied);
@@ -396,11 +489,143 @@ final class R2Adapter implements FilesystemAdapter
     {
         try {
             $key = $this->fileKey($path, true);
-            $this->client()->putObject(['Bucket' => $this->bucket, 'Key' => $key, 'Body' => $body] + $this->headersFor($key));
-            $this->forget();
+            $size = is_resource($body) ? (fstat($body)['size'] ?? null) : strlen($body);
+            if ($size !== null && $size > self::MAX_OBJECT_BYTES) {
+                throw new InvalidArgumentException('The file is larger than R2 can store.');
+            }
+            if (is_resource($body) && $size !== null && $size > $this->multipartThreshold) {
+                $this->multipartUpload($key, $body, $size);
+            } else {
+                $this->client()->putObject(['Bucket' => $this->bucket, 'Key' => $key, 'Body' => $body] + $this->headersFor($key));
+            }
         } catch (Throwable $e) {
             throw UnableToWriteFile::atLocation($path, ErrorDescriber::describe($e), $e);
+        } finally {
+            $this->forget();
         }
+    }
+
+    /**
+     * Uploads a stream in equal parts (R2 rejects unequal ones; only the last
+     * may be smaller), PART_CONCURRENCY at a time. The SDK retries failed
+     * parts; if the upload still fails it is aborted, so no parts are left.
+     *
+     * @param resource $body
+     */
+    private function multipartUpload(string $key, $body, int $size): void
+    {
+        $headers = $this->headersFor($key);
+        $uploader = new MultipartUploader($this->client(), $body, [
+            'bucket' => $this->bucket,
+            'key' => $key,
+            'part_size' => self::partSize($size, self::MIN_UPLOAD_PART_BYTES),
+            'concurrency' => self::PART_CONCURRENCY,
+            'before_initiate' => static function (CommandInterface $command) use ($headers): void {
+                foreach ($headers as $name => $value) {
+                    $command[$name] = $value;
+                }
+            },
+        ]);
+        try {
+            $uploader->upload();
+        } catch (MultipartUploadException $e) {
+            $this->abortUpload($key, $e);
+            throw $e;
+        }
+    }
+
+    /**
+     * Copies one object: CopyObject up to 5 GiB, a multipart copy above.
+     *
+     * @param int|null $size the source's size, if known (null: CopyObject)
+     */
+    private function copyKey(string $from, string $to, ?int $size): void
+    {
+        if ($size !== null && $size > self::MAX_SINGLE_PART_BYTES) {
+            $this->multipartCopy($from, $to, $size);
+
+            return;
+        }
+        $this->client()->copyObject($this->copyArgs($from, $to));
+    }
+
+    /**
+     * Copies an object over 5 GiB with UploadPartCopy. As with CopyObject,
+     * the stored headers are kept unless the extension changes, in which case
+     * they are set for the new name. The source's metadata is read here and
+     * passed on without its ETag, so the SDK sends no x-amz-copy-source-if-match
+     * (R2 does not support conditional headers on UploadPartCopy). The source
+     * is passed as bucket and key, so the SDK encodes it like copyArgs() does.
+     */
+    private function multipartCopy(string $from, string $to, int $size): void
+    {
+        $client = $this->client();
+        $source = $client->headObject(['Bucket' => $this->bucket, 'Key' => $from])->toArray();
+        unset($source['ETag'], $source['VersionId'], $source['@metadata']);
+        $source['ContentLength'] = $size;
+        $config = [
+            'bucket' => $this->bucket,
+            'key' => $to,
+            'part_size' => self::partSize($size, self::COPY_PART_BYTES),
+            'concurrency' => self::PART_CONCURRENCY,
+            'source_metadata' => new Result($source),
+            'metadata_directive' => 'COPY',
+        ];
+        if (strtolower(pathinfo($from, PATHINFO_EXTENSION)) !== strtolower(pathinfo($to, PATHINFO_EXTENSION))) {
+            $headers = $this->headersFor($to);
+            $config['metadata_directive'] = 'REPLACE';
+            $config['before_initiate'] = static function (CommandInterface $command) use ($headers): void {
+                foreach ($headers as $name => $value) {
+                    $command[$name] = $value;
+                }
+            };
+        }
+        $copier = new MultipartCopy($client, ['source_bucket' => $this->bucket, 'source_key' => $from], $config);
+        try {
+            $copier->copy();
+        } catch (MultipartUploadException $e) {
+            $this->abortUpload($to, $e);
+            throw $e;
+        }
+    }
+
+    private function abortUpload(string $key, MultipartUploadException $e): void
+    {
+        $uploadId = $e->getState()->getId()['UploadId'] ?? null;
+        if (!is_string($uploadId) || $uploadId === '') {
+            return; // the upload was never started
+        }
+        try {
+            $this->client()->abortMultipartUpload(['Bucket' => $this->bucket, 'Key' => $key, 'UploadId' => $uploadId]);
+        } catch (Throwable) {
+            // R2 aborts incomplete uploads after 7 days by default.
+        }
+    }
+
+    /**
+     * Part size for an object: at least $minimum, whole MiB, and large enough
+     * to stay within MAX_PARTS parts.
+     */
+    public static function partSize(int $size, int $minimum): int
+    {
+        $mib = 1024 * 1024;
+
+        return max($minimum, (int)ceil($size / self::MAX_PARTS / $mib) * $mib);
+    }
+
+    /**
+     * The object's size from this request's metadata memory or one HEAD;
+     * null if unknown (the copy then fails or succeeds on its own).
+     */
+    private function knownSize(string $path): ?int
+    {
+        try {
+            $meta = $this->head(PathGuard::normalize($path));
+        } catch (Throwable) {
+            return null;
+        }
+
+        return is_array($meta) ? $meta['size'] : null;
     }
 
     /**
@@ -439,13 +664,13 @@ final class R2Adapter implements FilesystemAdapter
     }
 
     /**
-     * @param array<string, string> $targets source key => destination key
+     * @param list<array{0: string, 1: string}> $targets [source key, destination key]
      * @return \Generator<int, CommandInterface>
      */
     private function copyCommands(array $targets): \Generator
     {
         $client = $this->client();
-        foreach ($targets as $from => $to) {
+        foreach ($targets as [$from, $to]) {
             // Same name under another folder: stored headers are kept.
             yield $client->getCommand('CopyObject', [
                 'Bucket' => $this->bucket,
@@ -459,14 +684,14 @@ final class R2Adapter implements FilesystemAdapter
      * Every key under a folder prefix, the marker included. Stops listing and
      * throws as soon as there are more than $maxObjects.
      *
-     * @return list<string>
+     * @return list<array{0: string, 1: int}> [key, size]
      */
     private function keysUnder(string $dirKey): array
     {
         $keys = [];
         foreach ($this->client()->getPaginator('ListObjectsV2', ['Bucket' => $this->bucket, 'Prefix' => $dirKey]) as $page) {
             foreach ($page['Contents'] ?? [] as $object) {
-                $keys[] = $object['Key'];
+                $keys[] = [(string)$object['Key'], (int)($object['Size'] ?? 0)];
             }
             if (count($keys) > $this->maxObjects) {
                 throw new TooManyObjects($this->maxObjects);
@@ -568,6 +793,7 @@ final class R2Adapter implements FilesystemAdapter
     private function forget(): void
     {
         $this->metadata = [];
+        $this->listingCache?->invalidate();
     }
 
     /**

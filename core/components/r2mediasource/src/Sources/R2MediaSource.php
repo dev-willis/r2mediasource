@@ -16,6 +16,8 @@ use R2MediaSource\Flysystem\PartiallyMoved;
 use R2MediaSource\Flysystem\R2Adapter;
 use R2MediaSource\Flysystem\TooManyObjects;
 use R2MediaSource\Support\ErrorDescriber;
+use R2MediaSource\Support\ContentCheck;
+use R2MediaSource\Support\ListingCache;
 use R2MediaSource\Support\PathGuard;
 use Throwable;
 use xPDO\xPDO;
@@ -41,6 +43,10 @@ class R2MediaSource extends modMediaSource
     private const SECRET_PROPERTY = 'secret_access_key';
     /** Largest file the manager may load into memory to view or download. */
     public const MAX_READ_BYTES = 16 * 1024 * 1024;
+    /** Longest side of the image core's phpThumb downloads for a TV preview. */
+    public const TV_PREVIEW_SIZE = 800;
+    /** Formats Cloudflare Image Transformations resizes (it never resizes SVG). */
+    private const TRANSFORMABLE_EXTENSIONS = ['jpg', 'jpeg', 'jpe', 'png', 'gif', 'webp', 'avif'];
 
     private const TEXT_EXTENSIONS = [
         'css', 'csv', 'htm', 'html', 'ics', 'ini', 'js', 'json', 'less', 'log', 'md', 'mjs',
@@ -114,6 +120,8 @@ class R2MediaSource extends modMediaSource
             $config->prefix,
             attachmentExtensions: $config->attachmentExtensions,
             maxObjects: $config->maxRenameObjects,
+            listingCache: new ListingCache($this->xpdo, $config->endpoint() . "\0" . $config->bucket, $config->listingCacheTtl),
+            multipartThreshold: $config->multipartThresholdBytes,
         ));
 
         return true;
@@ -268,6 +276,24 @@ class R2MediaSource extends modMediaSource
     }
 
     /**
+     * URL of an image for display in the manager at about $width x $height:
+     * resized by Cloudflare Image Transformations when image_transform is on
+     * and the format can be resized, otherwise the public URL of the original.
+     */
+    public function imageUrl(string $path, int $width, int $height): string
+    {
+        $normalized = $this->config ? PathGuard::tryNormalize($path) : null;
+        if ($normalized === null || $normalized === '') {
+            return '';
+        }
+        if ($this->config->imageTransform && in_array(self::extension($normalized), self::TRANSFORMABLE_EXTENSIONS, true)) {
+            return $this->config->transformUrl($normalized, $width, $height);
+        }
+
+        return (string)$this->getObjectUrl($normalized);
+    }
+
+    /**
      * Front-end output of image/file TVs. Values that are not a valid object
      * path give an empty string rather than being passed through.
      *
@@ -290,11 +316,18 @@ class R2MediaSource extends modMediaSource
      */
     public function prepareSrcForThumb($src)
     {
-        if (preg_match('#^https?://#i', (string)$src)) {
+        $src = (string)$src;
+        // Core's System/PhpThumb fetches an SVG from this URL and echoes it
+        // from the manager's own domain, where script in it would run. No
+        // preview for SVGs (the TV still stores and outputs them normally).
+        if (in_array(self::extension((string)parse_url($src, PHP_URL_PATH)), ['svg', 'svgz'], true)) {
+            return '';
+        }
+        if (preg_match('#^https?://#i', $src)) {
             return $src;
         }
 
-        return $this->getObjectUrl($src) ?: '';
+        return $this->imageUrl($src, self::TV_PREVIEW_SIZE, self::TV_PREVIEW_SIZE);
     }
 
     /**
@@ -410,7 +443,7 @@ class R2MediaSource extends modMediaSource
             $node['menu'] = ['items' => $this->getListFileContextMenu($file, false, $node)];
             if (!$properties['hideTooltips']) {
                 $node['qtip'] = in_array($ext, $imageExtensions, true)
-                    ? '<img src="' . self::html($url) . '" width="' . $previewWidth . '" height="' . $previewHeight
+                    ? '<img src="' . self::html($this->imageUrl($file, $previewWidth, $previewHeight)) . '" width="' . $previewWidth . '" height="' . $previewHeight
                         . '" style="object-fit:contain" loading="lazy" alt="' . self::html($name) . '">'
                     : '';
             }
@@ -461,10 +494,10 @@ class R2MediaSource extends modMediaSource
                 'name' => basename($file),
                 'cls' => 'icon-' . $ext,
                 'preview' => $isImage ? 1 : 0,
-                'image' => $isImage ? $url : '',
+                'image' => $isImage ? $this->imageUrl($file, $width, $height) : '',
                 'image_width' => $width,
                 'image_height' => $height,
-                'thumb' => $isImage ? $url : '',
+                'thumb' => $isImage ? $this->imageUrl($file, $thumbWidth, $thumbHeight) : '',
                 'thumb_width' => $thumbWidth,
                 'thumb_height' => $thumbHeight,
                 'url' => $file,
@@ -759,7 +792,8 @@ class R2MediaSource extends modMediaSource
     {
         $dir = $this->requestPath($path);
         $file = $dir === null ? null : $this->newPath($dir, (string)$name);
-        if ($file === null || !$this->checkFileType($file) || !$this->filesystem) {
+        if ($file === null || !$this->checkFileType($file) || !$this->filesystem
+            || !$this->contentMatches($file, substr((string)$content, 0, ContentCheck::HEAD_BYTES), 'name')) {
             return false;
         }
 
@@ -791,7 +825,8 @@ class R2MediaSource extends modMediaSource
         if ($file === '') {
             $this->addError('file', $this->xpdo->lexicon('file_err_nf'));
         }
-        if ($file === null || $file === '' || !$this->checkFileType($file) || !$this->filesystem) {
+        if ($file === null || $file === '' || !$this->checkFileType($file) || !$this->filesystem
+            || !$this->contentMatches($file, substr((string)$content, 0, ContentCheck::HEAD_BYTES), 'file')) {
             return false;
         }
 
@@ -946,7 +981,7 @@ class R2MediaSource extends modMediaSource
             return false;
         }
 
-        $maxFileSize = min((int)$this->xpdo->getOption('upload_maxsize', null, 1048576), R2Adapter::MAX_SINGLE_PART_BYTES);
+        $maxFileSize = min((int)$this->xpdo->getOption('upload_maxsize', null, 1048576), R2Adapter::MAX_OBJECT_BYTES);
         $uploaded = [];
         foreach ($objects as $key => $file) {
             $this->xpdo->invokeEvent('OnFileManagerBeforeUpload', [
@@ -984,6 +1019,9 @@ class R2MediaSource extends modMediaSource
             $size = (int)@filesize($file['tmp_name']);
             if ($size > $maxFileSize) {
                 $this->addError('path', $this->xpdo->lexicon('file_err_too_large', ['size' => $size, 'allowed' => $maxFileSize]));
+                continue;
+            }
+            if (!$this->contentMatches($path, (string)@file_get_contents($file['tmp_name'], false, null, 0, ContentCheck::HEAD_BYTES), 'path')) {
                 continue;
             }
 
@@ -1067,7 +1105,7 @@ class R2MediaSource extends modMediaSource
 
     protected function buildManagerImagePreview($path, $ext, $width, $height, $bases, $properties = [])
     {
-        return ['src' => (string)$this->getObjectUrl($path), 'width' => $width, 'height' => $height];
+        return ['src' => $this->imageUrl((string)$path, (int)$width, (int)$height), 'width' => $width, 'height' => $height];
     }
 
     /**
@@ -1092,7 +1130,7 @@ class R2MediaSource extends modMediaSource
 
     /**
      * Lists one folder, filtered and capped. Stops requesting further pages
-     * once MAX_LIST_ENTRIES is reached.
+     * once MAX_LIST_ENTRIES is reached. Uses the listing cache.
      *
      * @return array{0: list<DirectoryAttributes>, 1: list<FileAttributes>}|null null on failure (error added)
      */
@@ -1107,45 +1145,36 @@ class R2MediaSource extends modMediaSource
         $skipped = self::extensionList($properties['skipExtensions'] ?? '');
 
         $dirs = $files = [];
-        $count = $unsafe = 0;
-        $truncated = false;
+        $unsafe = 0;
         try {
-            foreach ($this->filesystem->listContents($dir, false) as $item) {
-                if ($count >= self::MAX_LIST_ENTRIES) {
-                    // Only now is it known that there is more; later pages are never fetched.
-                    $truncated = true;
-                    break;
-                }
-                $name = basename($item->path());
-                if (isset($skipNames[$name])) {
-                    continue;
-                }
-                if (!PathGuard::isDisplaySafe($name) || PathGuard::tryNormalize($item->path()) === null) {
-                    $unsafe++;
-                    continue;
-                }
-                if ($item instanceof DirectoryAttributes) {
-                    if (!$wantDirs) {
-                        continue;
-                    }
-                    $dirs[mb_strtolower($name, 'UTF-8') . "\0" . $name] = $item;
-                } elseif ($item instanceof FileAttributes) {
-                    if (!$wantFiles) {
-                        continue;
-                    }
-                    $ext = self::extension($name);
-                    if (($allowed && !in_array($ext, $allowed, true)) || in_array($ext, $skipped, true)) {
-                        continue;
-                    }
-                    $files[mb_strtolower($name, 'UTF-8') . "\0" . $name] = $item;
-                }
-                $count++;
-            }
+            // Capped before filtering: hidden entries count towards the limit too.
+            [$items, $truncated] = $this->r2()->listFolder($dir, self::MAX_LIST_ENTRIES);
         } catch (FilesystemException $e) {
             $this->addError('path', $this->xpdo->lexicon('r2mediasource.err_request'));
             $this->logFailure('list', $dir === '' ? '/' : $dir, $e);
 
             return null;
+        }
+        foreach ($items as $item) {
+            $name = basename($item->path());
+            if (isset($skipNames[$name])) {
+                continue;
+            }
+            if (!PathGuard::isDisplaySafe($name) || PathGuard::tryNormalize($item->path()) === null) {
+                $unsafe++;
+                continue;
+            }
+            if ($item instanceof DirectoryAttributes) {
+                if ($wantDirs) {
+                    $dirs[mb_strtolower($name, 'UTF-8') . "\0" . $name] = $item;
+                }
+            } elseif ($item instanceof FileAttributes && $wantFiles) {
+                $ext = self::extension($name);
+                if (($allowed && !in_array($ext, $allowed, true)) || in_array($ext, $skipped, true)) {
+                    continue;
+                }
+                $files[mb_strtolower($name, 'UTF-8') . "\0" . $name] = $item;
+            }
         }
 
         if ($unsafe) {
@@ -1175,11 +1204,6 @@ class R2MediaSource extends modMediaSource
             }
             if ($this->checkFileExists() && $this->filesystem->fileExists($new)) {
                 $this->addError($field, sprintf($this->xpdo->lexicon('file_err_ae'), self::html(basename($new))));
-
-                return false;
-            }
-            if ($this->filesystem->fileSize($old) > R2Adapter::MAX_SINGLE_PART_BYTES) {
-                $this->addError($field, $this->xpdo->lexicon('r2mediasource.err_copy_too_large'));
 
                 return false;
             }
@@ -1288,6 +1312,21 @@ class R2MediaSource extends modMediaSource
     /**
      * The adapter, for the folder operations Flysystem's API does not have.
      */
+    /**
+     * Refuses content that does not match an image extension (ContentCheck);
+     * adds an error and returns false then.
+     */
+    private function contentMatches(string $path, string $head, string $field): bool
+    {
+        $ext = self::extension($path);
+        if (!ContentCheck::applies($ext) || ContentCheck::matches($ext, $head)) {
+            return true;
+        }
+        $this->addError($field, $this->xpdo->lexicon('r2mediasource.err_content_mismatch', ['name' => self::html(basename($path)), 'ext' => self::html($ext)]));
+
+        return false;
+    }
+
     private function r2(): R2Adapter
     {
         return $this->adapter;

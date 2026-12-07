@@ -47,7 +47,7 @@ $missing = array_diff(array_unique($need), array_keys($_lang));
 $ok(!$missing, 'setting names, descriptions and area translated' . ($missing ? ': ' . implode(',', $missing) : ''));
 
 use R2MediaSource\Config\{SourceConfig as C, InvalidConfigException as E, Jurisdiction as J};
-$good = ['account_id' => str_repeat('a1', 16), 'bucket' => 'my-bucket', 'public_url' => 'https://Media.Example.com', 'prefix' => '/site//uploads'];
+$good = $good0 = ['account_id' => str_repeat('a1', 16), 'bucket' => 'my-bucket', 'public_url' => 'https://Media.Example.com', 'prefix' => '/site//uploads'];
 $c = C::fromProperties($good);
 $ok($c->publicUrl === 'https://media.example.com/', 'public url normalized: ' . $c->publicUrl);
 $ok($c->prefix === 'site/uploads/', 'prefix normalized: ' . $c->prefix);
@@ -98,4 +98,28 @@ $ok($withEnv->resolve(8, $settings, ['access_key_id' => 'PROP-KEY']) === null, '
 $ok($withEnv->resolve(8, $settings, ['access_key_id' => 'PROP-KEY', 'secret_access_key' => "bad secret\n"]) === null, 'unusable property values: no token, no fallback');
 $ok($noEnv->resolve(8, $settings, ['access_key_id' => " PROP-KEY\n", 'secret_access_key' => ' PROP-SECRET '])?->secretAccessKey() === 'PROP-SECRET', 'pasted property values trimmed');
 unlink($cfg);
+// Content check signatures (R2MediaSource\Support\ContentCheck).
+use R2MediaSource\Support\ContentCheck as CC;
+$avif = pack('N', 28) . 'ftypavif' . "\0\0\0\0" . 'avifmif1miaf';
+$avifCompat = pack('N', 32) . 'ftypmif1' . "\0\0\0\0" . 'mif1avifmiafMA1B';
+$heic = pack('N', 24) . 'ftypheic' . "\0\0\0\0" . 'mif1heic';
+$good = ['jpg' => "\xFF\xD8\xFF\xE0", 'jpeg' => "\xFF\xD8\xFF\xDB", 'png' => "\x89PNG\r\n\x1A\n", 'gif' => 'GIF87a', 'webp' => "RIFF\x10\0\0\0WEBPVP8 ",
+    'avif' => $avif, 'bmp' => 'BM....', 'ico' => "\0\0\1\0\1\0", 'tif' => "II*\0", 'tiff' => "MM\0*"];
+$allGood = true;
+foreach ($good as $ext => $head) { $allGood = $allGood && CC::applies($ext) && CC::matches($ext, $head) && CC::matches(strtoupper($ext), $head); }
+$ok($allGood, 'every checked image type accepts its own signature, any case');
+$ok(CC::matches('avif', $avifCompat) && !CC::matches('avif', $heic), 'AVIF: brand found among compatible brands; HEIC is not AVIF');
+$bad = ['jpg' => '<html>', 'png' => "\xFF\xD8\xFF", 'gif' => 'GIF90a', 'webp' => "RIFF\0\0\0\0WAVE", 'avif' => '', 'bmp' => 'MB', 'ico' => "\0\0\2\0", 'tiff' => 'II+'];
+$noneBad = true;
+foreach ($bad as $ext => $head) { $noneBad = $noneBad && !CC::matches($ext, $head); }
+$ok($noneBad, 'other content under an image extension refused');
+$ok(!CC::applies('svg') && !CC::applies('txt') && CC::matches('txt', '<html>'), 'SVG and non-image extensions are not checked');
+
+// Image transformations need a Cloudflare zone, not r2.dev.
+try { C::fromProperties(['image_transform' => '1', 'public_url' => 'https://pub-abc.r2.dev/'] + $good0); $ok(false, 'image_transform with r2.dev refused'); }
+catch (E $e) { $ok(array_keys($e->errors) === ['image_transform'], 'image_transform with r2.dev refused, error on that field only'); }
+$ok(C::fromProperties(['image_transform' => '0', 'public_url' => 'https://pub-abc.r2.dev/'] + $good0)->publicUrl === 'https://pub-abc.r2.dev/', 'r2.dev is fine without transformations');
+$ok(C::isR2DevUrl('https://PUB-1.R2.DEV/x') && !C::isR2DevUrl('https://r2.dev.example.com/') && !C::isR2DevUrl('https://notr2.dev.example.com/'), 'r2.dev detection: host suffix only, any case');
+$t = C::fromProperties(['image_transform' => '1', 'public_url' => 'https://img.example.com/media/', 'prefix' => 'a b/'] + $good0);
+$ok($t->transformUrl('c/d#e.jpg', 120, 0) === 'https://img.example.com/cdn-cgi/image/width=120,height=1,fit=scale-down,format=auto/media/a%20b/c/d%23e.jpg', 'transformUrl: path and prefix encoded, sizes at least 1');
 echo $fail ? "\n$fail FAILED\n" : "\nALL PASSED\n"; exit($fail ? 1 : 0);

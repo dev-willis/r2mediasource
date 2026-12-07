@@ -54,7 +54,7 @@ $ok = static function (bool $cond, string $msg) use (&$fail): void {
         $fail++;
     }
 };
-$signature = 'r2mediasource-0.3.0-dev';
+$signature = 'r2mediasource-0.4.0-dev';
 $componentDir = MODX_CORE_PATH . 'components/r2mediasource/';
 $typeListed = static function () use ($modx): bool {
     $types = json_decode($modx->runProcessor(GetSourceTypes::class)->getResponse(), true);

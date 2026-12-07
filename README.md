@@ -8,9 +8,10 @@ Requires MODX 3.0+ and PHP 8.1+ with the sodium, fileinfo, mbstring and curl
 extensions. It uses the AWS SDK and Flysystem that ship with MODX
 core, so the package contains no `vendor/` directory.
 
-> **Status: 0.3.0-dev.** Browsing, previews, viewing, downloading, uploads,
-> folders, editing, renaming, moving and deleting work. Listing cache, image
-> transforms and multipart uploads are still to come.
+> **Status: 0.4.0-dev.** Browsing, previews, viewing, downloading, uploads,
+> folders, editing, renaming, moving and deleting work, with a folder listing
+> cache, optional resized previews (Cloudflare Image Transformations) and
+> multipart uploads and copies. Release packaging and polish are next.
 
 ## Why not the core S3 media source?
 
@@ -32,12 +33,16 @@ Flysystem API directly as well as the media source methods.
 | | Requests |
 |---|---|
 | Page that outputs R2 image/file TVs | none (no S3 client is even built) |
-| Open a folder (tree or grid) | 1 `ListObjectsV2` per 1000 entries |
+| Open a folder (tree or grid) | 1 `ListObjectsV2` per 1000 entries; none if listed within `listing_cache_ttl` (default 60 s) and nothing was written to the bucket since |
+| Manager thumbnails and previews | none to R2; with `image_transform`, the browser loads resized copies from `/cdn-cgi/image/` |
 | View or download a file | 1 `HEAD` + 1 `GET` |
 | Upload or create a file | 1 `HEAD` (exists check) + 1 `PUT` |
+| Upload over `multipart_threshold` (default 50 MB), *p* parts | 1 `HEAD` + `CreateMultipartUpload` + *p* `UploadPart` (3 in parallel) + `CompleteMultipartUpload`; on failure `AbortMultipartUpload` |
 | Create a folder | 1 `ListObjectsV2` (exists check) + 1 `PUT` of the marker |
 | Rename or move a file | `HEAD`s + 1 `CopyObject` + 1 `DeleteObject` |
-| Rename, move or delete a folder of *n* objects | ⌈*n*/1000⌉ `ListObjectsV2` + *n* `CopyObject` (8 in parallel) + ⌈*n*/1000⌉ `DeleteObjects` |
+| … over 5 GiB | `HEAD`s + `CreateMultipartUpload` + 1 `UploadPartCopy` per 512 MiB + `CompleteMultipartUpload` + 1 `DeleteObject` |
+| Rename, move or delete a folder of *n* objects | ⌈*n*/1000⌉ `ListObjectsV2` + *n* `CopyObject` (8 in parallel; files over 5 GiB in parts, one after another) + ⌈*n*/1000⌉ `DeleteObjects` |
+| Any write | also empties the bucket's cached listings (no request) |
 | Any ACL call | never |
 
 ## Layout
@@ -57,7 +62,8 @@ core/components/r2mediasource/
   src/Client/               API token lookup, S3 client factory
   src/Flysystem/            R2 adapter (no ACLs, listing-based metadata)
   src/Sources/              the media source class and its xPDO map
-  src/Support/              path checks, error descriptions
+  src/Support/              path checks, error descriptions, listing cache,
+                            content check
   lexicon/ docs/
 ```
 
@@ -153,7 +159,18 @@ database.)
 - Folder operations are capped (`max_rename_objects`) and never leave a
   folder half moved.
 - Uploads must be files PHP received in the request (`is_uploaded_file`).
-- Planned: checking file contents against their extension.
+- Uploaded, created and edited files with an image extension must start with
+  that image type's signature (`src/Support/ContentCheck.php`), so HTML or
+  script named `.jpg` is refused. Other extensions are not checked; adding
+  `X-Content-Type-Options: nosniff` with a Cloudflare Transform Rule on the
+  custom domain is recommended in readme.txt.
+- SVG image TVs get no preview: core's `System/PhpThumb` would download the
+  SVG and echo it from the manager's own domain.
+- The listing cache holds only names, sizes and dates, keyed by a hash of
+  endpoint, bucket, a per-bucket generation token and folder; any write
+  through an R2 source replaces the token.
+- `image_transform` URLs are built from integers and the encoded object path
+  only; no input reaches the option string.
 
 ## License
 

@@ -12,9 +12,12 @@ use Psr\Http\Message\RequestInterface;
  * In-process stand-in for R2's S3 API, used as the S3 client's http_handler.
  *
  * Understands ListObjectsV2 (with small pages, to exercise pagination),
- * HeadObject, GetObject, PutObject, CopyObject, DeleteObject and
- * DeleteObjects on one path-style bucket, and records every request.
- * Anything else gets 501, so unexpected calls (ACLs, bucket checks) show up.
+ * HeadObject, GetObject, PutObject, CopyObject, DeleteObject, DeleteObjects
+ * and multipart uploads (CreateMultipartUpload, UploadPart, UploadPartCopy,
+ * CompleteMultipartUpload, AbortMultipartUpload) on one path-style bucket,
+ * and records every request. Like R2, it refuses a multipart upload whose
+ * parts (other than the last) differ in size or are under 5 MiB. Anything
+ * else gets 501, so unexpected calls (ACLs, bucket checks) show up.
  */
 final class FakeR2
 {
@@ -26,6 +29,10 @@ final class FakeR2
     private array $failures = [];
     /** @var list<callable(RequestInterface, string): ?int> return a status to fail a request */
     private array $failWhen = [];
+    /** @var array<string, array{key: string, type: string, disposition: ?string, parts: array<int, array{size: int, body: string}>}> open multipart uploads */
+    private array $uploads = [];
+    private int $nextUpload = 1;
+    private const MIN_PART = 5 * 1024 * 1024;
 
     public function __construct(
         public readonly string $host,
@@ -83,6 +90,12 @@ final class FakeR2
         return array_map([$this, 'describe'], $this->requests);
     }
 
+    /** Multipart uploads started but neither completed nor aborted. */
+    public function openUploads(): int
+    {
+        return count($this->uploads);
+    }
+
     public function count(string $kind): int
     {
         return count(array_filter($this->log(), static fn ($l) => str_starts_with($l, $kind . ' ')));
@@ -112,6 +125,17 @@ final class FakeR2
         }
         if ($r->getMethod() === 'POST' && $key === '' && array_key_exists('delete', $query)) {
             return 'DELETEMANY ' . substr_count((string)$r->getBody(), '<Key>');
+        }
+        if ($key !== '' && $r->getMethod() === 'POST' && array_key_exists('uploads', $query)) {
+            return 'MPU-INIT ' . $key;
+        }
+        if ($key !== '' && isset($query['uploadId'])) {
+            return match ($r->getMethod()) {
+                'PUT' => ($r->hasHeader('x-amz-copy-source') ? 'PARTCOPY ' : 'PART ') . $key . ' #' . ($query['partNumber'] ?? '?'),
+                'POST' => 'MPU-DONE ' . $key,
+                'DELETE' => 'MPU-ABORT ' . $key,
+                default => $r->getMethod() . ' ' . $key . '?uploadId',
+            };
         }
         if ($r->getMethod() === 'PUT' && $r->hasHeader('x-amz-copy-source')) {
             return 'COPY ' . $this->copySource($r) . ' -> ' . $key;
@@ -163,6 +187,21 @@ final class FakeR2
 
             return new Response(200, ['Content-Type' => 'application/xml'], '<?xml version="1.0" encoding="UTF-8"?><DeleteResult/>');
         }
+        if ($key !== '' && $r->getMethod() === 'POST' && array_key_exists('uploads', $query)) {
+            $id = 'upload-' . $this->nextUpload++;
+            $this->uploads[$id] = [
+                'key' => $key,
+                'type' => $r->getHeaderLine('Content-Type') ?: 'application/octet-stream',
+                'disposition' => $r->getHeaderLine('Content-Disposition') ?: null,
+                'parts' => [],
+            ];
+
+            return $this->xml('<InitiateMultipartUploadResult><Bucket>' . $this->bucket . '</Bucket><Key>' . htmlspecialchars($key, ENT_XML1)
+                . '</Key><UploadId>' . $id . '</UploadId></InitiateMultipartUploadResult>');
+        }
+        if ($key !== '' && isset($query['uploadId'])) {
+            return $this->multipart($r, $key, (string)$query['uploadId'], $query);
+        }
         if ($key !== '' && $r->getMethod() === 'PUT' && !isset($query['acl'])) {
             if ($r->hasHeader('x-amz-copy-source')) {
                 $from = $this->objects[$this->copySource($r)] ?? null;
@@ -208,11 +247,98 @@ final class FakeR2
                 'Last-Modified' => gmdate('D, d M Y H:i:s \G\M\T', $o['modified']),
                 'ETag' => '"' . md5($o['body']) . '"',
             ];
+            if ($o['disposition'] !== null) {
+                $headers['Content-Disposition'] = $o['disposition'];
+            }
 
             return new Response(200, $headers, $r->getMethod() === 'HEAD' ? '' : $o['body']);
         }
 
         return $this->error(501, 'NotImplemented');
+    }
+
+    private function multipart(RequestInterface $r, string $key, string $id, array $query): Response
+    {
+        $upload = $this->uploads[$id] ?? null;
+        if ($upload === null || $upload['key'] !== $key) {
+            return $this->error(404, 'NoSuchUpload');
+        }
+        if ($r->getMethod() === 'DELETE') {
+            unset($this->uploads[$id]);
+
+            return new Response(204);
+        }
+        if ($r->getMethod() === 'PUT') {
+            $n = (int)($query['partNumber'] ?? 0);
+            if ($n < 1 || $n > 10000) {
+                return $this->error(400, 'InvalidArgument');
+            }
+            if ($r->hasHeader('x-amz-copy-source')) {
+                $from = $this->objects[$this->copySource($r)] ?? null;
+                if ($from === null) {
+                    return $this->error(404, 'NoSuchKey');
+                }
+                if (!preg_match('/^bytes=(\d+)-(\d+)$/', $r->getHeaderLine('x-amz-copy-source-range'), $m) || (int)$m[2] >= $from['size'] || (int)$m[1] > (int)$m[2]) {
+                    return $this->error(400, 'InvalidRange');
+                }
+                $length = (int)$m[2] - (int)$m[1] + 1;
+                $this->uploads[$id]['parts'][$n] = ['size' => $length, 'body' => substr($from['body'], (int)$m[1], $length)];
+
+                return $this->xml('<CopyPartResult><ETag>"p' . $n . '"</ETag><LastModified>' . gmdate('Y-m-d\TH:i:s.000\Z') . '</LastModified></CopyPartResult>');
+            }
+            $body = (string)$r->getBody();
+            $this->uploads[$id]['parts'][$n] = ['size' => strlen($body), 'body' => $body];
+
+            return new Response(200, ['ETag' => '"p' . $n . '"']);
+        }
+        if ($r->getMethod() === 'POST') {
+            $xml = simplexml_load_string((string)$r->getBody());
+            $numbers = [];
+            foreach ($xml->Part as $part) {
+                $numbers[] = (int)$part->PartNumber;
+            }
+            if ($numbers === [] || $numbers !== range(1, count($numbers))) {
+                return $this->error(400, 'InvalidPartOrder');
+            }
+            $parts = [];
+            foreach ($numbers as $n) {
+                if (!isset($upload['parts'][$n])) {
+                    return $this->error(400, 'InvalidPart');
+                }
+                $parts[] = $upload['parts'][$n];
+            }
+            $first = $parts[0]['size'];
+            foreach (array_slice($parts, 0, -1) as $part) {
+                if ($part['size'] !== $first) {
+                    return $this->error(400, 'InvalidPart'); // R2: all parts but the last must be equal
+                }
+                if ($part['size'] < self::MIN_PART) {
+                    return $this->error(400, 'EntityTooSmall');
+                }
+            }
+            if (end($parts)['size'] > $first) {
+                return $this->error(400, 'InvalidPart');
+            }
+            $this->objects[$key] = [
+                'body' => implode('', array_column($parts, 'body')),
+                'type' => $upload['type'],
+                'size' => array_sum(array_column($parts, 'size')),
+                'modified' => time(),
+                'disposition' => $upload['disposition'],
+            ];
+            ksort($this->objects, SORT_STRING);
+            unset($this->uploads[$id]);
+
+            return $this->xml('<CompleteMultipartUploadResult><Bucket>' . $this->bucket . '</Bucket><Key>' . htmlspecialchars($key, ENT_XML1)
+                . '</Key><ETag>"mpu"</ETag></CompleteMultipartUploadResult>');
+        }
+
+        return $this->error(501, 'NotImplemented');
+    }
+
+    private function xml(string $body): Response
+    {
+        return new Response(200, ['Content-Type' => 'application/xml'], '<?xml version="1.0" encoding="UTF-8"?>' . $body);
     }
 
     private function list(array $q): Response

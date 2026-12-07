@@ -18,6 +18,7 @@ use MODX\Revolution\Sources\modMediaSource;
 use Psr\Http\Message\RequestInterface;
 use R2MediaSource\Client\CredentialResolver;
 use R2MediaSource\Client\Credentials;
+use R2MediaSource\Flysystem\R2Adapter;
 use R2MediaSource\Sources\R2MediaSource;
 use R2MediaSource\Tests\FakeR2;
 
@@ -76,6 +77,7 @@ $source->setProperties([
     'bucket' => 'test-bucket',
     'prefix' => 'site',
     'public_url' => 'https://media.example.com',
+    'listing_cache_ttl' => 0, // request counts below; the cache has its own checks
 ], true);
 $source->save();
 $sourceId = (int)$source->get('id');
@@ -196,13 +198,14 @@ $ok($s->renameObject('docs/renamed.svg', '../../x.svg') === false && $fake->requ
 // --- Uploads -------------------------------------------------------------------------
 $s = $fresh();
 $before = $logCount('file_upload');
-$ok($s->uploadObjectsToContainer('photos', [$upload('up.jpg', 'JPEGDATA', 'text/html')]) === true, 'upload' . $errors($s));
+$jpeg = "\xFF\xD8\xFF\xE0JPEGDATA";
+$ok($s->uploadObjectsToContainer('photos', [$upload('up.jpg', $jpeg, 'text/html')]) === true, 'upload' . $errors($s));
 $up = $fake->object('site/photos/up.jpg');
-$ok($up['body'] === 'JPEGDATA' && $up['type'] === 'image/jpeg', 'uploaded; Content-Type from the name, not the browser');
+$ok($up['body'] === $jpeg && $up['type'] === 'image/jpeg', 'uploaded; Content-Type from the name, not the browser');
 $ok($logCount('file_upload') === $before + 1, 'upload is in the manager log');
 
 $s = $fresh();
-$ok($s->uploadObjectsToContainer('photos', [$upload('up.jpg', 'OTHER')]) === false && $fake->object('site/photos/up.jpg')['body'] === 'JPEGDATA', 'upload does not overwrite');
+$ok($s->uploadObjectsToContainer('photos', [$upload('up.jpg', "\xFF\xD8\xFF\xE0OTHER")]) === false && $fake->object('site/photos/up.jpg')['body'] === $jpeg, 'upload does not overwrite');
 
 $s = $fresh();
 $r = $s->uploadObjectsToContainer('/', [$upload('shell.php', '<?php'), $upload('ok.txt', 'fine'), $upload("x'.txt", 'x')]);
@@ -318,6 +321,7 @@ $other->setProperties([
     'bucket' => 'other-bucket',
     'prefix' => '',
     'public_url' => 'https://other.example.com',
+    'listing_cache_ttl' => 0,
 ], true);
 $other->save();
 $otherId = (int)$other->get('id');
@@ -394,6 +398,137 @@ $ok($credA->fingerprint() !== $credB->fingerprint() && $credA->origin === Creden
 $ok($credC?->accessKeyId === 'FAKEKEYID' && $credC->origin === Credentials::SOURCE_SETTINGS, 'a source without a config entry falls back to the settings');
 
 R2MediaSource::setDefaultHttpHandler(null);
+
+// --- Listing cache -----------------------------------------------------------------------
+$cached = static fn (array $more = []) => $fresh(['listing_cache_ttl' => 120] + $more); // not the default: see browse.test.php
+$names = static fn (array $rows) => array_column($rows, 'name');
+$s = $cached();
+$ok($s->createContainer('cachetest', '/') === true, 'cache: a write first, so nothing cached by an earlier test run can be read');
+$fake->put('site/cachetest/a.txt', 'a', 'text/plain')->put('site/cachetest/b.png', "\x89PNG\r\n\x1A\nB", 'image/png');
+
+$s = $cached();
+$first = $s->getObjectsInContainer('cachetest');
+$ok($fake->count('LIST') > 0 && $names($first) === ['a.txt', 'b.png'], 'first listing asks R2');
+$s = $cached();
+$again = $s->getObjectsInContainer('cachetest');
+$tree = $s->getContainerList('cachetest');
+$ok($fake->requests === [] && $again === $first && array_column($tree, 'text') === ['a.txt', 'b.png'], 'grid and tree again within the TTL: no requests, same rows');
+$ok($s->getFilesystem()->fileSize('cachetest/a.txt') === 1 && $fake->requests === [], 'sizes from a cached listing need no HEAD');
+
+$fake->put('site/cachetest/outside.txt', 'written by another tool');
+$s = $cached();
+$ok(!in_array('outside.txt', $names($s->getObjectsInContainer('cachetest')), true) && $fake->requests === [], 'a change by another tool is not seen until the TTL ends (documented)');
+$s = $fresh(['listing_cache_ttl' => 0]);
+$ok(in_array('outside.txt', $names($s->getObjectsInContainer('cachetest')), true) && $fake->count('LIST') > 0, 'listing_cache_ttl 0: always asks R2');
+$s = $cached(['allowedFileTypes' => 'txt']);
+$ok($names($s->getObjectsInContainer('cachetest')) === ['a.txt'] && $fake->requests === [], 'filters still apply to a cached listing');
+
+$writes = [
+    'new folder' => static fn (R2MediaSource $s) => $s->createContainer('sub', 'cachetest'),
+    'new file' => static fn (R2MediaSource $s) => $s->createObject('cachetest', 'n.txt', 'x') !== false,
+    'upload' => static fn (R2MediaSource $s) => $s->uploadObjectsToContainer('cachetest', [$upload('up.txt', 'u')]),
+    'edit' => static fn (R2MediaSource $s) => $s->updateObject('cachetest/n.txt', 'longer') !== false,
+    'rename file' => static fn (R2MediaSource $s) => $s->renameObject('cachetest/n.txt', 'm.txt'),
+    'move file' => static fn (R2MediaSource $s) => $s->moveObject('cachetest/m.txt', 'cachetest/sub/'),
+    'delete file' => static fn (R2MediaSource $s) => $s->removeObject('cachetest/up.txt'),
+    'rename folder' => static fn (R2MediaSource $s) => $s->renameContainer('cachetest/sub', 'sub2'),
+    'delete folder' => static fn (R2MediaSource $s) => $s->removeContainer('cachetest/sub2'),
+];
+foreach ($writes as $what => $write) {
+    $s = $cached();
+    $before = array_merge($names($s->getObjectsInContainer('cachetest')), array_column($s->getContainerList('cachetest'), 'text'));
+    $s = $cached();
+    $done = $write($s);
+    $s = $cached();
+    $after = array_merge($names($s->getObjectsInContainer('cachetest')), array_column($s->getContainerList('cachetest'), 'text'));
+    $ok($done === true && $fake->count('LIST') > 0, "{$what}: the next listing asks R2 again" . $errors($s));
+}
+$ok(array_column($cached()->getContainerList('cachetest'), 'text') === ['a.txt', 'b.png', 'outside.txt'], 'listing after all the writes is current');
+
+$s = $cached();
+$s->getObjectsInContainer('cachetest');
+$neighbour = $fresh(['prefix' => 'siteX']);
+$neighbour->createObject('', 'from-neighbour.txt', 'x');
+$s = $cached();
+$s->getObjectsInContainer('cachetest');
+$ok($fake->count('LIST') > 0, 'a write through another source on the same bucket (other prefix) invalidates too');
+$s = $cached(['prefix' => 'siteX']);
+$rows = $names($s->getObjectsInContainer(''));
+$ok(in_array('from-neighbour.txt', $rows, true) && !in_array('a.txt', $rows, true) && $fake->count('LIST') > 0, 'another prefix never reads this prefix\'s cached listing');
+
+$s = $cached();
+$s->getObjectsInContainer('cachetest');
+$modx->getCacheManager()->refresh(['default' => []]);
+$s = $cached();
+$s->getObjectsInContainer('cachetest');
+$ok($fake->count('LIST') > 0, 'Clear Cache empties cached listings');
+
+// --- Multipart uploads ---------------------------------------------------------------------
+$mib = 1024 * 1024;
+$bigBody = str_repeat('0123456789abcdef', 12 * $mib / 16);   // 12 MiB
+$modx->setOption('upload_maxsize', 64 * $mib);
+$s = $fresh(['multipart_threshold' => 5]);
+$ok($s->uploadObjectsToContainer('', [$upload('big.html', $bigBody)]) === true, 'upload above multipart_threshold' . $errors($s));
+$big = $fake->object('site/big.html');
+$ok($big !== null && $big['size'] === strlen($bigBody) && $big['body'] === $bigBody, 'multipart: object complete and byte-identical');
+$ok($big['type'] === 'text/html' && $big['disposition'] === 'attachment', 'multipart: Content-Type and attachment from the file name, set when the upload starts');
+$log = $fake->log();
+$ok(in_array('MPU-INIT site/big.html', $log, true) && $fake->count('PART') === 2 && in_array('MPU-DONE site/big.html', $log, true) && $fake->count('PUT') === 0, 'multipart: start, 2 equal 8 MiB-based parts, complete; no single PUT: ' . json_encode($log));
+$ok($fake->openUploads() === 0, 'multipart: no upload left open');
+
+$s = $fresh(['multipart_threshold' => 40]);
+$s->uploadObjectsToContainer('', [$upload('below.html', $bigBody)]);
+$ok($fake->count('PUT') === 1 && $fake->count('PART') === 0, 'below the threshold: one PutObject');
+
+$s = $fresh(['multipart_threshold' => 5]);
+$fake->failWhen(static fn (RequestInterface $r) => str_contains($r->getUri()->getQuery(), 'partNumber=2') ? 403 : null);
+$ok($s->uploadObjectsToContainer('', [$upload('fails.zip', $bigBody)]) === false && $fake->object('site/fails.zip') === null, 'a part that fails fails the upload, no object');
+$ok($fake->count('MPU-ABORT') === 1 && $fake->openUploads() === 0, 'failed multipart upload is aborted: no parts left behind');
+$fake->failWhen(null);
+$modx->setOption('upload_maxsize', 1048576);
+
+$ok(R2Adapter::partSize(12 * $mib, R2Adapter::MIN_UPLOAD_PART_BYTES) === 8 * $mib
+    && R2Adapter::partSize(200 * 1024 * $mib, R2Adapter::MIN_UPLOAD_PART_BYTES) === 21 * $mib
+    && R2Adapter::partSize(R2Adapter::MAX_OBJECT_BYTES, R2Adapter::COPY_PART_BYTES) * R2Adapter::MAX_PARTS >= R2Adapter::MAX_OBJECT_BYTES
+    && R2Adapter::partSize(R2Adapter::MAX_OBJECT_BYTES, R2Adapter::COPY_PART_BYTES) <= R2Adapter::MAX_SINGLE_PART_BYTES, 'part sizes: whole MiB, within 10,000 parts, never over 5 GiB');
+
+// --- Copies over 5 GiB (UploadPartCopy) ------------------------------------------------------
+$gib = 1024 * $mib;
+$fake->put('site/huge/my big.mp4', 'MOVIE', 'video/mp4', 6 * $gib)->put('site/huge/small.txt', 's', 'text/plain');
+$s = $fresh();
+$ok($s->renameObject('huge/my big.mp4', 'my big 2.mp4') === true, 'rename a 6 GiB file' . $errors($s));
+$moved = $fake->object('site/huge/my big 2.mp4');
+$ok($moved !== null && $moved['size'] === 6 * $gib && $moved['type'] === 'video/mp4' && $fake->object('site/huge/my big.mp4') === null, 'moved: full size, stored Content-Type kept, original gone');
+$partCopies = array_values(array_filter($fake->requests, static fn (RequestInterface $r) => $r->hasHeader('x-amz-copy-source-range')));
+$ok(count($partCopies) === 12 && $fake->count('COPY') === 0, '12 UploadPartCopy parts of 512 MiB, no CopyObject');
+$ok(array_filter($partCopies, static fn (RequestInterface $r) => $r->hasHeader('x-amz-copy-source-if-match')) === [], 'no conditional copy headers (R2 does not support them on UploadPartCopy)');
+$ok($partCopies[0]->getHeaderLine('x-amz-copy-source') === '/test-bucket/site/huge/my%20big.mp4', 'copy source encoded like CopyObject\'s (%20, not +): ' . $partCopies[0]->getHeaderLine('x-amz-copy-source'));
+
+$s = $fresh();
+$ok($s->renameObject('huge/my big 2.mp4', 'my big 2.mpeg') === true && ($fake->object('site/huge/my big 2.mpeg')['type'] ?? '') === 'video/mpeg', 'large rename to another extension: Content-Type set for the new name');
+
+$s = $fresh();
+$ok($s->renameContainer('huge', 'huge2') === true && $fake->keys('site/huge/') === [] && ($fake->object('site/huge2/my big 2.mpeg')['size'] ?? 0) === 6 * $gib && $fake->object('site/huge2/small.txt') !== null, 'folder rename with a 6 GiB file: everything moved' . $errors($s));
+$ok($fake->count('COPY') === 1 && count(array_filter($fake->requests, static fn (RequestInterface $r) => $r->hasHeader('x-amz-copy-source-range'))) === 12, 'small file by CopyObject, large one in parts');
+
+$s = $fresh();
+$fake->failWhen(static fn (RequestInterface $r) => $r->hasHeader('x-amz-copy-source-range') && str_contains($r->getUri()->getQuery(), 'partNumber=3') ? 403 : null);
+$ok($s->renameContainer('huge2', 'huge3') === false && $fake->keys('site/huge3/') === [] && count($fake->keys('site/huge2/')) === 2, 'a failed large copy rolls the folder rename back: nothing moved, nothing left over');
+$ok($fake->openUploads() === 0, 'failed multipart copy aborted');
+$fake->failWhen(null);
+
+// --- Content check -------------------------------------------------------------------------
+$s = $fresh();
+$ok($s->uploadObjectsToContainer('', [$upload('fake.jpg', '<html><script>alert(1)</script>')]) === false && $fake->object('site/fake.jpg') === null && $fake->requests === [], 'HTML named .jpg refused, without requests');
+$ok(str_contains($errors($s), 'fake.jpg'), 'the error names the file');
+$s = $fresh();
+$ok($s->uploadObjectsToContainer('', [$upload('png.jpg', "\x89PNG\r\n\x1A\nxxxx")]) === false && $fake->object('site/png.jpg') === null, 'a PNG named .jpg refused');
+$s = $fresh();
+$ok($s->uploadObjectsToContainer('', [$upload('real.gif', 'GIF89a....')]) === true && $fake->object('site/real.gif') !== null, 'a real GIF accepted');
+$s = $fresh();
+$ok($s->createObject('', 'made.png', 'not a png') === false && $fake->requests === [], 'creating an image file with other content refused');
+$s = $fresh();
+$ok($s->uploadObjectsToContainer('', [$upload('page.txt', '<html>text files are not checked</html>')]) === true, 'other extensions are not checked');
 
 // --- Flysystem directly (core's MountManager and processors use it) -----------------------
 $s = $fresh();

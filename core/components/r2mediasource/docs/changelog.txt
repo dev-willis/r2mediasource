@@ -1,7 +1,23 @@
 Changelog for R2MediaSource
 
-Unreleased
+R2MediaSource 0.4.0-dev
 ====================================
+- Folder listings are cached for listing_cache_ttl seconds (default 60;
+  0 turns it off). Any write through an R2 media source empties the cache
+  for the whole bucket; Clear Cache empties it too
+- image_transform: manager thumbnails, previews, tree tooltips and TV
+  previews are resized by Cloudflare Image Transformations instead of
+  loading the originals. Needs a custom domain on a Cloudflare zone; an
+  r2.dev public URL with image_transform on is a configuration error
+- SVG image TVs show no preview: core's phpThumb processor would fetch the
+  SVG and serve it from the manager's domain
+- Uploads over multipart_threshold MB are sent in parts (3 in parallel,
+  equal part sizes as R2 requires); a failed upload is aborted
+- Files over 5 GB can be renamed and moved (UploadPartCopy in 512 MiB
+  parts, also inside folder renames, with the same rollback). The 5 GB
+  upload limit is replaced by R2's object size limit
+- Uploaded, created and edited files with an image extension must contain
+  that kind of image (checked from their first bytes)
 - Each media source can have its own R2 API token, in its new
   access_key_id and secret_access_key properties. Lookup order: config
   file, source properties, environment, system settings. A source with

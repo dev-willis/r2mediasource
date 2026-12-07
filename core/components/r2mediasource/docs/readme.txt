@@ -1,14 +1,15 @@
 --------------------
 R2MediaSource
 --------------------
-Version: 0.3.0-dev
+Version: 0.4.0-dev
 Requires: MODX 3.0+, PHP 8.1+ (sodium, fileinfo, mbstring, curl)
 
 Adds Cloudflare R2 as a media source type for public buckets served from a
 custom domain.
 
 This is a development build: browse, preview, view, download, upload,
-create folders and text files, edit, rename, move and delete.
+create folders and text files, edit, rename, move and delete, with cached
+folder listings, optional resized previews and multipart uploads.
 
 Setup
   1. In the Cloudflare dashboard, connect a custom domain to the bucket
@@ -52,10 +53,59 @@ Folders
   parallel). Folders with more files than the max_rename_objects property
   (default 1000) are refused before anything changes.
 
+Folder listing cache
+  Folder listings are kept in the MODX cache for listing_cache_ttl seconds
+  (default 60, at most 3600; 0 turns the cache off), so opening a folder
+  again, or the tree and the grid of the same folder, needs no request to R2.
+  Any change made through an R2 media source empties the cache for that
+  whole bucket at once. Changes made by other tools (the Cloudflare
+  dashboard, rclone, scripts) show once the time runs out, or straight away
+  after Site > Clear Cache. Use 0 if they must always show at once.
+
+Resized previews (image_transform)
+  By default, thumbnails and previews in the manager load the full-size
+  original. With image_transform on, they are resized by Cloudflare Image
+  Transformations instead (/cdn-cgi/image/ on the public URL), and TV image
+  previews download an 800 px copy rather than the original. This needs:
+    - a custom domain on a Cloudflare zone as the public URL (r2.dev URLs
+      cannot be used: the source shows a configuration error), and
+    - Images > Transformations enabled for that zone in the dashboard.
+  Cloudflare counts each image at each size as one unique transformation:
+  5,000 a month are free, then they are billed (see Cloudflare's pricing).
+  Each image uses at most three sizes (grid, preview, tree tooltip).
+  JPEG, PNG, GIF, WebP and AVIF are resized; SVG and others are shown as
+  they are. SVG image TVs show no preview, because core would download the
+  SVG and serve it from the manager's own domain; the TV itself works as
+  usual.
+
+Large files
+  Uploads larger than multipart_threshold MB (default 50, minimum 5) are sent
+  in parts, three at a time, each part retried on its own. If an upload
+  fails it is cancelled, so no parts are left behind. If PHP stops in the
+  middle, R2 removes the unfinished upload after 7 days (a default rule on
+  every bucket: keep it, under bucket > Settings > Object lifecycle rules).
+  Renaming or moving a file over 5 GB copies it in 512 MB parts.
+
+  A file still has to get to the server first: PHP's upload_max_filesize
+  and post_max_size, the web server's request size limit and, if the site
+  is behind Cloudflare, Cloudflare's 100 MB request limit (Free and Pro
+  plans) all apply before this extra sees the file. Very large files are
+  best put in the bucket with another tool.
+
+Content check
+  Files with an image extension (jpg, jpeg, png, gif, webp, avif, bmp, ico,
+  tif, tiff) must start like that kind of image when they are uploaded,
+  created or edited; anything else (for example HTML named .jpg) is refused.
+  Other extensions are not checked. For defence in depth, add the response
+  header "X-Content-Type-Options: nosniff" to the custom domain with a
+  Cloudflare Transform Rule (Rules > Transform Rules > Modify Response
+  Header).
+
 Limits
   - Folders show at most 5000 entries.
-  - Files over 5 GB cannot be renamed or moved, and uploads are limited to
-    5 GB (and to the upload_maxsize system setting).
+  - Uploads are limited by the upload_maxsize system setting (and R2's
+    object size limit of about 5 TB).
+  - Files written to the bucket by other tools are not checked.
   - Files over 16 MB cannot be viewed or downloaded through the manager;
     open them from their public URL instead.
   - Names containing ' " < > ` \ or control characters are not listed.

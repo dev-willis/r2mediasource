@@ -73,6 +73,7 @@ $source->setProperties([
     'bucket' => 'test-bucket',
     'prefix' => 'site',
     'public_url' => 'https://media.example.com',
+    'listing_cache_ttl' => 0, // request counts below; the cache has its own checks
 ], true);
 // In memory only: the site's real settings are not touched.
 $modx->setOption(CredentialResolver::SETTING_ACCESS_KEY_ID, 'FAKEKEYID');
@@ -137,6 +138,49 @@ $ok(count($grid) === 3 && ($b['size'] ?? 0) === 2048 && ($b['lastmod'] ?? 0) ===
 $ok(($b['thumb'] ?? '') === 'https://media.example.com/site/photos/b.jpg' && ($b['url'] ?? '') === 'photos/b.jpg', 'grid thumb is public URL, url is the relative path');
 $ok($fake->count('HEAD') === 0 && $fake->count('LIST') === 3, 'grid: listing pages only, no HEAD per file: ' . json_encode($fake->log()));
 $ok($s->getFilesystem()->fileExists('photos/b.jpg') && $fake->count('HEAD') === 0, 'fileExists after a listing needs no request');
+
+// --- Image previews: Cloudflare Image Transformations (image_transform) ------------
+$withProps = static function (array $props) use ($modx, $sourceId, $fake): R2MediaSource {
+    /** @var R2MediaSource $s */
+    $s = $modx->getObject(modMediaSource::class, $sourceId);
+    $s->setProperties($props, true);
+    $s->setHttpHandler($fake);
+    $s->initialize();
+    $fake->reset();
+
+    return $s;
+};
+$thumbW = (int)$modx->getOption('filemanager_thumb_width', null, 100);
+$thumbH = (int)$modx->getOption('filemanager_thumb_height', null, 80);
+$cdn = 'https://media.example.com/cdn-cgi/image/';
+
+$s = $withProps(['image_transform' => true]);
+$ok($s->hasErrors() === false && $s->imageUrl('photos/my file #1.jpg', 10, 20) === $cdn . 'width=10,height=20,fit=scale-down,format=auto/site/photos/my%20file%20%231.jpg', 'transform URL: integer options, prefix and percent-encoded path');
+$grid = $s->getObjectsInContainer('photos');
+$b = array_values(array_filter($grid, static fn ($r) => $r['name'] === 'b.jpg'))[0] ?? [];
+$a = array_values(array_filter($grid, static fn ($r) => $r['name'] === 'a.PNG'))[0] ?? [];
+$ok(($b['thumb'] ?? '') === $cdn . "width={$thumbW},height={$thumbH},fit=scale-down,format=auto/site/photos/b.jpg", 'grid thumbnail is resized by Cloudflare, at the manager thumbnail size: ' . ($b['thumb'] ?? '-'));
+$ok(str_starts_with($b['image'] ?? '', $cdn) && str_starts_with($a['thumb'] ?? '', $cdn), 'large preview resized too; upper-case extension handled');
+$ok(($b['fullRelativeUrl'] ?? '') === 'https://media.example.com/site/photos/b.jpg', 'links and the file URL still point at the original');
+$tree = $s->getContainerList('photos/');
+$node = array_values(array_filter($tree, static fn ($n) => ($n['path'] ?? '') === 'photos/b.jpg'))[0] ?? [];
+$ok(str_contains($node['qtip'] ?? '', 'src="' . $cdn) && ($node['url'] ?? '') === 'https://media.example.com/site/photos/b.jpg', 'tree tooltip resized, node URL is the original');
+$ok($s->imageUrl('photos/logo.svg', 10, 10) === 'https://media.example.com/site/photos/logo.svg', 'SVG is never sent through transformations (Cloudflare does not resize it)');
+$ok($s->prepareSrcForThumb('photos/b.jpg') === $cdn . 'width=' . R2MediaSource::TV_PREVIEW_SIZE . ',height=' . R2MediaSource::TV_PREVIEW_SIZE . ',fit=scale-down,format=auto/site/photos/b.jpg', 'TV preview: phpThumb downloads a resized copy, not the original');
+$ok($s->prepareSrcForThumb('photos/logo.svg') === '' && $s->prepareSrcForThumb('https://cdn.example.org/a.SVG') === '' && $s->prepareSrcForThumb('photos/x.svgz') === '', 'no server-side fetch of SVGs for TV previews (core would echo them from the manager domain)');
+$ok($s->prepareSrcForThumb('../../etc/passwd') === '', 'traversal in a TV preview path gives nothing');
+
+$s = $withProps(['image_transform' => true, 'public_url' => 'https://media.example.com:8443/assets/']);
+$ok($s->imageUrl('photos/b.jpg', 5, 6) === 'https://media.example.com:8443/cdn-cgi/image/width=5,height=6,fit=scale-down,format=auto/assets/site/photos/b.jpg', 'public URL with a port and a path: /cdn-cgi/image/ at the host root, path kept');
+
+// (Core's setProperties() with merge drops values equal to the default and, if
+// nothing is left, empties every property: pass a non-default value along.)
+$s = $withProps(['image_transform' => false, 'public_url' => 'https://media.example.com']);
+$ok($s->imageUrl('photos/b.jpg', 10, 20) === 'https://media.example.com/site/photos/b.jpg' && $s->prepareSrcForThumb('photos/b.jpg') === 'https://media.example.com/site/photos/b.jpg', 'image_transform off: originals, as before');
+
+$s = $withProps(['image_transform' => true, 'public_url' => 'https://pub-0123456789abcdef.r2.dev']);
+$ok($s->initialize() === false && isset($s->getErrors()['image_transform']), 'image_transform with an r2.dev public URL is a configuration error');
+$ok($fake->requests === [], 'building preview URLs makes no requests');
 
 // --- Listing limit: exactly at the limit is complete; one more is truncated ------------
 // Files plus one folder: MAX-1 files = exactly MAX entries; MAX files = one too many.
