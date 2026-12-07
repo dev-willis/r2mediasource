@@ -156,8 +156,10 @@ if ($write) {
     $posts = count(array_filter($requests, static fn ($r) => str_starts_with($r, 'POST ')));
     $puts = count(array_filter($requests, static fn ($r) => str_starts_with($r, 'PUT ')));
     $ok($posts === 2 && $puts === 2, "multipart: start + 2 parts + complete ({$posts} POST, {$puts} PUT)");
+    // Compared by download: a Cloudflare zone may leave Content-Length out of HEAD responses.
+    $got = @file_get_contents((string)$s->getObjectUrl("{$dir}/big.html") . '?r2ms=' . bin2hex(random_bytes(4)), false, stream_context_create(['http' => ['timeout' => 60, 'header' => "Accept-Encoding: identity\r\n"]]));
+    $ok(is_string($got) && strlen($got) === filesize($bigTmp) && md5($got) === md5_file($bigTmp), 'public URL: multipart object complete and identical: ' . (is_string($got) ? strlen($got) : '-') . ' bytes');
     $h = $headers((string)$s->getObjectUrl("{$dir}/big.html"));
-    $ok(str_contains($h['status'], ' 200') && ($h['content-length'] ?? '') === (string)filesize($bigTmp), 'public URL: multipart object complete: ' . ($h['content-length'] ?? '-') . ' bytes');
     $ok(str_starts_with($h['content-type'] ?? '', 'text/html') && str_starts_with($h['content-disposition'] ?? '', 'attachment'), 'multipart object has the file name\'s headers: ' . json_encode([$h['content-type'] ?? null, $h['content-disposition'] ?? null]));
     @unlink($bigTmp);
     $s = $fresh();
@@ -167,6 +169,36 @@ if ($write) {
     $ok(str_contains($h['status'], ' 200') && str_starts_with($h['content-type'] ?? '', 'text/plain'), 'public URL: upload stored as text/plain, not the browser\'s type: ' . ($h['content-type'] ?? '-'));
     $h = $headers((string)$s->getObjectUrl("{$dir}/page.html"));
     $ok(str_starts_with($h['content-disposition'] ?? '', 'attachment'), 'public URL: html served as attachment: ' . ($h['content-disposition'] ?? '-'));
+
+    // Resized previews through Cloudflare Image Transformations (only when the source has image_transform on).
+    $s = $fresh();
+    $config = $s->getConfig();
+    if ($config && $config->imageTransform) {
+        $img = imagecreatetruecolor(400, 300);
+        imagefilledrectangle($img, 0, 0, 399, 299, imagecolorallocate($img, 30, 120, 200));
+        $pngTmp = tempnam(sys_get_temp_dir(), 'r2ms');
+        imagepng($img, $pngTmp);
+        $ok($s->uploadObjectsToContainer($dir, [['name' => 'pic.png', 'tmp_name' => $pngTmp, 'error' => 0, 'type' => 'image/png']]), 'upload a 400x300 PNG: ' . json_encode($s->getErrors()));
+        @unlink($pngTmp);
+        $s = $fresh();
+        $grid = $s->getObjectsInContainer($dir);
+        $pic = array_values(array_filter($grid, static fn ($r) => $r['name'] === 'pic.png'))[0] ?? [];
+        $thumb = (string)($pic['thumb'] ?? '');
+        $ok(str_contains($thumb, '/cdn-cgi/image/'), 'grid thumbnail is a transform URL: ' . $thumb);
+        $body = @file_get_contents($thumb, false, stream_context_create(['http' => ['timeout' => 20, 'ignore_errors' => true]]));
+        $status = $http_response_header[0] ?? 'no response';
+        $resized = '';
+        foreach ($http_response_header ?? [] as $line) {
+            if (stripos($line, 'cf-resized:') === 0) { $resized = trim(substr($line, 11)); }
+        }
+        $size = is_string($body) ? @getimagesizefromstring($body) : false;
+        $ok(str_contains($status, ' 200') && $size !== false, "thumbnail served: {$status}, " . ($size ? "{$size[0]}x{$size[1]} {$size['mime']}" : 'not an image') . ", cf-resized: {$resized}");
+        $ok($size !== false && $size[0] <= (int)$modx->getOption('filemanager_thumb_width', null, 100) && $size[1] <= (int)$modx->getOption('filemanager_thumb_height', null, 80) && !str_contains($resized, 'err'), 'thumbnail resized by Cloudflare, not the 400x300 original');
+        $s = $fresh();
+        $ok($s->removeObject("{$dir}/pic.png"), 'delete the PNG: ' . json_encode($s->getErrors()));
+    } else {
+        echo "SKIP image_transform is off for this source\n";
+    }
 
     $s = $fresh();
     $ok($s->renameObject("{$dir}/page.html", 'page.txt'), 'rename with new extension (CopyObject REPLACE): ' . json_encode($s->getErrors()));

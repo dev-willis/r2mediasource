@@ -19,19 +19,22 @@
   once before).
 - **Last full results (2026-12-06):** 35/41/61/140 checks
   (config/manager/browse/write), all passing; `live.test.php 81 r2ms-test
-  --write` passing, including a 12 MiB multipart upload.
+  --write` passing, including a 12 MiB multipart upload and a resized
+  thumbnail from Cloudflare Image Transformations.
 - **Remote:** private GitHub repo https://github.com/dev-willis/r2mediasource
 - **Live test source:** media source 81 "r2 test" (bucket
-  `r2mediasource-test`, prefix `r2ms-test`, r2.dev public URL, token in the
-  source's own properties).
+  `r2mediasource-test`, prefix `r2ms-test`, public URL
+  `https://media.ravenflight.media` with Image Transformations on, since
+  2026-12-06; token in the source's own properties).
 
 ## Open items, in order
 
-1. **Transforms live test.** David connects a custom domain to the test
-   bucket and turns on Image Transformations for its zone. Then set source
-   81's public URL to that domain, turn `image_transform` on, and check
-   thumbnails in the manager (and add a check to `live.test.php` that a
-   `/cdn-cgi/image/` URL returns 200 with an image Content-Type).
+1. **Transforms: passed live 2026-12-06.** `live.test.php --write` uploads
+   a 400x300 PNG and fetches its grid thumbnail from `/cdn-cgi/image/`:
+   100x75, `cf-resized: internal=ok`. Still worth a look in the manager in a
+   browser. Note: on the custom domain, HEAD responses for HTML leave out
+   Content-Length, so the live test compares the multipart object by
+   download.
 2. **Moves between two real buckets** (T-044): needs a second bucket and
    token. Covered against the fake only.
 3. **Copies over 5 GiB** are tested against the fake only (a live test would
