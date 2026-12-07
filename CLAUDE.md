@@ -38,6 +38,11 @@ before changing behaviour.
   (configurable with `attachment_extensions`).
 - Folder ops are copy-then-delete with rollback, limited by the
   `max_rename_objects` property (default 1000).
+- Uninstall is refused while R2 media sources exist (decided 2026-12-07);
+  the check (`_build/validators/validate.uninstall.php`) sits on every
+  vehicle. Don't delete sources on uninstall.
+- 1.0.0-pl is published as a GitHub release and on the MODX extras
+  repository (David submits to extras.modx.com).
 
 ## Working rules
 

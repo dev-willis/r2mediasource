@@ -1,5 +1,14 @@
 Changelog for R2MediaSource
 
+R2MediaSource 1.0.0-pl
+====================================
+- First stable release
+- Uninstalling is refused while Cloudflare R2 media sources exist (the log
+  names them); nothing is removed. Delete them or change their type first
+- readme.txt lists every media source property
+- Tested: clean install, reinstall, upgrade from 0.4.0-dev and uninstall
+  through Package Management; live against R2 with a custom domain
+
 R2MediaSource 0.4.0-dev
 ====================================
 - Folder listings are cached for listing_cache_ttl seconds (default 60;

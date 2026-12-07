@@ -8,10 +8,11 @@ Requires MODX 3.0+ and PHP 8.1+ with the sodium, fileinfo, mbstring and curl
 extensions. It uses the AWS SDK and Flysystem that ship with MODX
 core, so the package contains no `vendor/` directory.
 
-> **Status: 0.4.0-dev.** Browsing, previews, viewing, downloading, uploads,
-> folders, editing, renaming, moving and deleting work, with a folder listing
+> **Status: 1.0.0-pl.** Browsing, previews, viewing, downloading, uploads,
+> folders, editing, renaming, moving and deleting, with a folder listing
 > cache, optional resized previews (Cloudflare Image Transformations) and
-> multipart uploads and copies. Release packaging and polish are next.
+> multipart uploads and copies. Private buckets (presigned URLs) are planned
+> for a later release.
 
 ## Why not the core S3 media source?
 
@@ -54,7 +55,8 @@ _build/
   dev.install.php           wires this repo into a local MODX site
   schema.generate.php       regenerates the class map from the schema
   data/settings.php         the namespace's system settings (API token)
-  validators/ resolvers/    install-time requirement checks, uninstall cleanup
+  validators/ resolvers/    install-time requirement checks, uninstall refusal
+                            while R2 sources exist, uninstall cleanup
 core/components/r2mediasource/
   bootstrap.php             autoloader + class map, runs on every request
   schema/                   registers R2MediaSource as a modMediaSource type
@@ -103,7 +105,17 @@ Package Management. Run it only against a disposable MODX site, never the dev
 site, whose `core/components/r2mediasource` is this repository:
 
 ```sh
-for phase in install installed reinstall uninstall uninstalled; do
+for phase in install installed refuse-uninstall reinstall uninstall uninstalled; do
+  ddev exec php tests/package.test.php /var/www/html/.pkgtest/core $phase
+done
+```
+
+To test an upgrade from the previous release (build it first from its tag or
+commit: `_packages/` is gitignored, and the test expects
+`_packages/r2mediasource-0.4.0-dev.transport.zip`):
+
+```sh
+for phase in install-previous upgrade upgraded uninstall uninstalled; do
   ddev exec php tests/package.test.php /var/www/html/.pkgtest/core $phase
 done
 ```
@@ -149,6 +161,10 @@ database.)
   source its own token in its properties or the config file.
 - The settings are kept on upgrade and removed on uninstall (an uninstall
   resolver also removes them when core would restore them after a reinstall).
+- Uninstall is refused while R2 media sources exist, so no source row (and
+  no token in its properties) is left behind for a type that no longer
+  loads. The check is on every vehicle: xPDO carries on after one vehicle
+  refuses, so a single check would leave a half-removed package.
 - Content-Type comes from the file name, never from the browser, and
   HTML, SVG, XML and JavaScript are stored as attachments
   (`attachment_extensions`), so a file uploaded to the bucket cannot run

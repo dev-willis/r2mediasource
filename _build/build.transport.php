@@ -23,8 +23,8 @@ set_time_limit(0);
 
 const PKG_NAME = 'R2MediaSource';
 const PKG_NAME_LOWER = 'r2mediasource';
-const PKG_VERSION = '0.4.0';
-const PKG_RELEASE = 'dev';
+const PKG_VERSION = '1.0.0';
+const PKG_RELEASE = 'pl';
 
 $root = dirname(__DIR__) . '/';
 $sources = [
@@ -78,6 +78,9 @@ $vehicle = $builder->createVehicle($namespace, [
 $vehicle->validate('php', [
     'source' => $sources['validators'] . 'validate.requirements.php',
 ]);
+// On every vehicle: see the validator.
+$uninstallCheck = ['source' => $sources['validators'] . 'validate.uninstall.php'];
+$vehicle->validate('php', $uninstallCheck);
 $vehicle->resolve('file', [
     'source' => $sources['source_core'],
     'target' => "return MODX_CORE_PATH . 'components/';",
@@ -104,11 +107,13 @@ foreach (require $sources['build'] . 'data/settings.php' as $key => $def) {
         'namespace' => PKG_NAME_LOWER,
         'area' => $def['area'],
     ], '', true, true);
-    $builder->putVehicle($builder->createVehicle($setting, [
+    $settingVehicle = $builder->createVehicle($setting, [
         xPDOTransport::UNIQUE_KEY => 'key',
         xPDOTransport::PRESERVE_KEYS => true,
         xPDOTransport::UPDATE_OBJECT => false,
-    ]));
+    ]);
+    $settingVehicle->validate('php', $uninstallCheck);
+    $builder->putVehicle($settingVehicle);
 }
 $modx->log(modX::LOG_LEVEL_INFO, 'Packaged system settings.');
 

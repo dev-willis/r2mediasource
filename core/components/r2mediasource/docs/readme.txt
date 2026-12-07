@@ -1,15 +1,16 @@
 --------------------
 R2MediaSource
 --------------------
-Version: 0.4.0-dev
+Version: 1.0.0-pl
 Requires: MODX 3.0+, PHP 8.1+ (sodium, fileinfo, mbstring, curl)
 
 Adds Cloudflare R2 as a media source type for public buckets served from a
 custom domain.
 
-This is a development build: browse, preview, view, download, upload,
-create folders and text files, edit, rename, move and delete, with cached
-folder listings, optional resized previews and multipart uploads.
+Browse, preview, view, download, upload, create folders and text files,
+edit, rename, move and delete, with cached folder listings, optional resized
+previews and multipart uploads. Each media source can use its own bucket and
+API token.
 
 Setup
   1. In the Cloudflare dashboard, connect a custom domain to the bucket
@@ -23,6 +24,29 @@ Setup
      secret_access_key properties, or in System Settings, namespace
      "r2mediasource", to share one token between all R2 media sources (or
      in the config file, see below).
+
+Properties
+  account_id          Cloudflare account ID (32 hex characters, on the R2
+                      overview page).
+  access_key_id,      This source's own R2 API token (see "API token").
+  secret_access_key
+  jurisdiction        Default, EU or FedRAMP: the jurisdiction the bucket
+                      was created in. It selects the API endpoint.
+  bucket              Bucket name.
+  prefix              Optional folder inside the bucket to use as this
+                      source's root; users cannot leave it.
+  public_url          https URL the bucket is served from (a custom domain).
+  image_transform     Resized manager previews (see below). Default off.
+  listing_cache_ttl   Seconds to cache folder listings, 0-3600. Default 60.
+  multipart_threshold Upload size in MB above which uploads go in parts.
+                      Default 50, minimum 5.
+  max_rename_objects  Largest folder that can be renamed, moved or deleted.
+                      Default 1000.
+  attachment_extensions  Extensions served as downloads rather than shown
+                      in the browser. Default html,htm,xhtml,shtml,xml,
+                      svg,svgz,js,mjs.
+  The usual allowedFileTypes, imageExtensions, skipFiles and skipExtensions
+  work as on a file media source.
 
 API token
   The token is read from the first of these that has one:
@@ -109,6 +133,16 @@ Limits
   - Files over 16 MB cannot be viewed or downloaded through the manager;
     open them from their public URL instead.
   - Names containing ' " < > ` \ or control characters are not listed.
+
+Upgrading and uninstalling
+  Upgrading keeps every media source, its properties and the API token.
+  Uninstalling is refused while any Cloudflare R2 media source exists (the
+  error log names them), so no source is left behind pointing at a type
+  that no longer exists, with its token still in the database. Delete those
+  sources, or change their type, under Media > Media Sources first.
+  Uninstalling removes the r2mediasource system settings (and any token in
+  them). After an upgrade, Package Management also lists the older version:
+  remove that one too to finish.
 
 Uses the AWS SDK and Flysystem bundled with MODX core; it does not
 ship its own copies.
