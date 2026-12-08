@@ -890,6 +890,21 @@ final class R2Adapter implements FilesystemAdapter
         }
     }
 
+    /**
+     * A presigned GET URL for a file, valid from $start for $ttl seconds.
+     * Signed locally: no request is made (the client is built if needed).
+     *
+     * @param array<string, string> $overrides response headers to sign in:
+     *        ResponseCacheControl, ResponseContentDisposition, ResponseContentType
+     */
+    public function presignedGetUrl(string $path, int $start, int $ttl, array $overrides = []): string
+    {
+        $allowed = array_intersect_key($overrides, array_flip(['ResponseCacheControl', 'ResponseContentDisposition', 'ResponseContentType']));
+        $command = $this->client()->getCommand('GetObject', ['Bucket' => $this->bucket, 'Key' => $this->fileKey($path)] + $allowed);
+
+        return (string)$this->client()->createPresignedRequest($command, $start + $ttl, ['start_time' => $start])->getUri();
+    }
+
     private function client(): S3ClientInterface
     {
         return $this->client ??= ($this->clientFactory)();

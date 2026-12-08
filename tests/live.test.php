@@ -6,8 +6,9 @@
  *
  * With --write it also creates a folder named r2ms-live-<random> at the
  * source root, uploads, edits, renames, moves and deletes inside it, checks
- * the stored headers through the public URL, and deletes the folder again.
- * Nothing outside that folder is touched.
+ * the stored headers through the public URL (or, for a private bucket, a
+ * presigned URL), and deletes the folder again. Nothing outside that folder
+ * is touched.
  *
  * Give the source its token in its access_key_id and secret_access_key
  * properties, or keep it out of the database in
@@ -54,6 +55,28 @@ $ok = static function (bool $cond, string $msg) use (&$fail): void {
     }
 };
 
+/**
+ * A URL to fetch: a cache-busting query on public URLs; presigned URLs are
+ * used as they are (any extra query parameter breaks the signature).
+ */
+$noCache = static fn (string $url): string => str_contains($url, 'X-Amz-Signature=') ? $url : $url . (str_contains($url, '?') ? '&' : '?') . 'r2ms=' . bin2hex(random_bytes(4));
+/**
+ * Status line and headers of a URL, by a one-byte ranged GET: a HEAD would not
+ * match a presigned GET's signature. Header names lower-case.
+ */
+$headers = static function (string $url) use ($noCache): array {
+    $ctx = stream_context_create(['http' => ['method' => 'GET', 'timeout' => 15, 'ignore_errors' => true, 'header' => "Range: bytes=0-0\r\nCache-Control: no-cache\r\n"]]);
+    @file_get_contents($noCache($url), false, $ctx);
+    $out = ['status' => $http_response_header[0] ?? 'no response'];
+    foreach (array_slice($http_response_header ?? [], 1) as $line) {
+        [$k, $v] = array_map('trim', explode(':', $line, 2)) + [1 => ''];
+        $out[strtolower($k)] = $v;
+    }
+
+    return $out;
+};
+$found = static fn (array $h): bool => (bool)preg_match('# 20[06]#', $h['status']);
+
 // Count requests by wrapping the SDK's default HTTP handler.
 $requests = [];
 $default = \Aws\default_http_handler();
@@ -74,6 +97,8 @@ if (!$source instanceof R2MediaSource) {
 $source->setHttpHandler($counting);
 $ok($source->initialize(), 'initializes: ' . json_encode($source->getErrors()));
 $ok($requests === [], 'initialize makes no requests');
+$private = (bool)$source->getConfig()?->private;
+echo $private ? "Private bucket: links are presigned.\n" : '';
 
 $t = microtime(true);
 $tree = $source->getContainerList($folder);
@@ -97,27 +122,15 @@ if ($small) {
     $data = $source->getObjectContents($small['id']);
     $ok(isset($data['content']) && strlen($data['content']) === $small['size'], "reads {$small['id']} ({$small['size']} bytes, {$data['mime']}) in " . count($requests) . ' requests');
 
-    $url = $source->getObjectUrl($small['id']);
-    $ctx = stream_context_create(['http' => ['method' => 'HEAD', 'timeout' => 10, 'ignore_errors' => true]]);
-    @file_get_contents($url, false, $ctx);
-    $status = $http_response_header[0] ?? 'no response';
-    $ok(str_contains($status, ' 200'), "public URL serves it: {$url} -> {$status}");
+    $url = (string)$source->getObjectUrl($small['id']);
+    $h = $headers($url);
+    $shown = $private ? strtok($url, '?') . '?…signed' : $url;
+    $ok($found($h), ($private ? 'presigned' : 'public') . " URL serves it: {$shown} -> {$h['status']}");
 } else {
     echo "SKIP no file under 1 MB in \"{$folder}/\" to read\n";
 }
 
 if ($write) {
-    $headers = static function (string $url): array {
-        $ctx = stream_context_create(['http' => ['method' => 'HEAD', 'timeout' => 10, 'ignore_errors' => true, 'header' => "Cache-Control: no-cache\r\n"]]);
-        @file_get_contents($url . '?r2ms=' . bin2hex(random_bytes(4)), false, $ctx);
-        $out = ['status' => $http_response_header[0] ?? 'no response'];
-        foreach (array_slice($http_response_header ?? [], 1) as $line) {
-            [$k, $v] = array_map('trim', explode(':', $line, 2)) + [1 => ''];
-            $out[strtolower($k)] = $v;
-        }
-
-        return $out;
-    };
     $fresh = static function () use ($modx, $sourceId, $counting): R2MediaSource {
         $s = $modx->getObject(modMediaSource::class, $sourceId);
         $s->setHttpHandler($counting);
@@ -157,7 +170,7 @@ if ($write) {
     $puts = count(array_filter($requests, static fn ($r) => str_starts_with($r, 'PUT ')));
     $ok($posts === 2 && $puts === 2, "multipart: start + 2 parts + complete ({$posts} POST, {$puts} PUT)");
     // Compared by download: a Cloudflare zone may leave Content-Length out of HEAD responses.
-    $got = @file_get_contents((string)$s->getObjectUrl("{$dir}/big.html") . '?r2ms=' . bin2hex(random_bytes(4)), false, stream_context_create(['http' => ['timeout' => 60, 'header' => "Accept-Encoding: identity\r\n"]]));
+    $got = @file_get_contents($noCache((string)$s->getObjectUrl("{$dir}/big.html")), false, stream_context_create(['http' => ['timeout' => 60, 'header' => "Accept-Encoding: identity\r\n"]]));
     $ok(is_string($got) && strlen($got) === filesize($bigTmp) && md5($got) === md5_file($bigTmp), 'public URL: multipart object complete and identical: ' . (is_string($got) ? strlen($got) : '-') . ' bytes');
     $h = $headers((string)$s->getObjectUrl("{$dir}/big.html"));
     $ok(str_starts_with($h['content-type'] ?? '', 'text/html') && str_starts_with($h['content-disposition'] ?? '', 'attachment'), 'multipart object has the file name\'s headers: ' . json_encode([$h['content-type'] ?? null, $h['content-disposition'] ?? null]));
@@ -166,7 +179,7 @@ if ($write) {
     $ok($s->removeObject("{$dir}/big.html"), 'delete the multipart object: ' . json_encode($s->getErrors()));
 
     $h = $headers((string)$s->getObjectUrl("{$dir}/upload.txt"));
-    $ok(str_contains($h['status'], ' 200') && str_starts_with($h['content-type'] ?? '', 'text/plain'), 'public URL: upload stored as text/plain, not the browser\'s type: ' . ($h['content-type'] ?? '-'));
+    $ok($found($h) && str_starts_with($h['content-type'] ?? '', 'text/plain'), 'public URL: upload stored as text/plain, not the browser\'s type: ' . ($h['content-type'] ?? '-'));
     $h = $headers((string)$s->getObjectUrl("{$dir}/page.html"));
     $ok(str_starts_with($h['content-disposition'] ?? '', 'attachment'), 'public URL: html served as attachment: ' . ($h['content-disposition'] ?? '-'));
 
@@ -194,6 +207,38 @@ if ($write) {
         $size = is_string($body) ? @getimagesizefromstring($body) : false;
         $ok(str_contains($status, ' 200') && $size !== false, "thumbnail served: {$status}, " . ($size ? "{$size[0]}x{$size[1]} {$size['mime']}" : 'not an image') . ", cf-resized: {$resized}");
         $ok($size !== false && $size[0] <= (int)$modx->getOption('filemanager_thumb_width', null, 100) && $size[1] <= (int)$modx->getOption('filemanager_thumb_height', null, 80) && !str_contains($resized, 'err'), 'thumbnail resized by Cloudflare, not the 400x300 original');
+        $s = $fresh();
+        $ok($s->removeObject("{$dir}/pic.png"), 'delete the PNG: ' . json_encode($s->getErrors()));
+    } elseif ($private) {
+        // Private bucket: thumbnails are presigned URLs of the original.
+        $img = imagecreatetruecolor(400, 300);
+        $pngTmp = tempnam(sys_get_temp_dir(), 'r2ms');
+        imagepng($img, $pngTmp);
+        $ok($s->uploadObjectsToContainer($dir, [['name' => 'pic.png', 'tmp_name' => $pngTmp, 'error' => 0, 'type' => 'image/png']]), 'upload a PNG to the private bucket: ' . json_encode($s->getErrors()));
+        @unlink($pngTmp);
+        $s = $fresh();
+        $grid = $s->getObjectsInContainer($dir);
+        $pic = array_values(array_filter($grid, static fn ($r) => $r['name'] === 'pic.png'))[0] ?? [];
+        $thumb = (string)($pic['thumb'] ?? '');
+        $ok(str_contains($thumb, 'X-Amz-Signature=') && ($pic['fullRelativeUrl'] ?? '') === "{$dir}/pic.png", 'grid thumbnail is presigned; editors get the plain path');
+        $body = @file_get_contents($thumb, false, stream_context_create(['http' => ['timeout' => 20, 'ignore_errors' => true]]));
+        $status = $http_response_header[0] ?? 'no response';
+        $cache = '';
+        foreach ($http_response_header ?? [] as $line) {
+            if (stripos($line, 'cache-control:') === 0) { $cache = trim(substr($line, 14)); }
+        }
+        $size = is_string($body) ? @getimagesizefromstring($body) : false;
+        $ok(str_contains($status, ' 200') && $size !== false && $size[0] === 400, "presigned thumbnail served: {$status}, " . ($size ? "{$size[0]}x{$size[1]}" : 'not an image'));
+        $ok(str_starts_with($cache, 'private, max-age='), "browser may cache it (signed Cache-Control): {$cache}");
+        $tampered = preg_replace('/X-Amz-Expires=\d+/', 'X-Amz-Expires=604800', $thumb);
+        $ok(!$found($headers($tampered)), 'a URL with a changed expiry is refused (signature)');
+        $r2 = (new ReflectionMethod($s, 'r2'))->invoke($s);
+        $expired = $r2->presignedGetUrl("{$dir}/pic.png", time() - 120, 60);
+        $h = $headers($expired);
+        $ok(str_contains($h['status'], ' 403'), 'an expired URL is refused: ' . $h['status']);
+        $plain = str_replace(strstr($thumb, '?'), '', $thumb);
+        $ok(!$found($headers($plain)), 'the object cannot be fetched without a signature');
+        $ok($s->prepareOutputUrl("{$dir}/pic.png") === '', 'front-end TV output of a private file is empty');
         $s = $fresh();
         $ok($s->removeObject("{$dir}/pic.png"), 'delete the PNG: ' . json_encode($s->getErrors()));
     } else {

@@ -4,8 +4,8 @@ R2MediaSource
 Version: 1.0.0-pl
 Requires: MODX 3.0+, PHP 8.1+ (sodium, fileinfo, mbstring, curl)
 
-Adds Cloudflare R2 as a media source type for public buckets served from a
-custom domain.
+Adds Cloudflare R2 as a media source type: public buckets served from a
+custom domain, and private buckets managed in the manager only.
 
 Browse, preview, view, download, upload, create folders and text files,
 edit, rename, move and delete, with cached folder listings, optional resized
@@ -33,10 +33,15 @@ Properties
   jurisdiction        Default, EU or FedRAMP: the jurisdiction the bucket
                       was created in. It selects the API endpoint.
   bucket              Bucket name.
+  bucket_access       Public (default) or Private (see "Private buckets").
   prefix              Optional folder inside the bucket to use as this
                       source's root; users cannot leave it.
   public_url          https URL the bucket is served from (a custom domain).
   image_transform     Resized manager previews (see below). Default off.
+  signed_url_ttl      Private buckets: seconds the manager's links stay
+                      valid, 60-604800. Default 3600.
+  private_thumb_max_mb  Private buckets: largest image (MB) shown as a
+                      thumbnail; bigger ones show an icon. Default 2.
   listing_cache_ttl   Seconds to cache folder listings, 0-3600. Default 60.
   multipart_threshold Upload size in MB above which uploads go in parts.
                       Default 50, minimum 5.
@@ -69,6 +74,21 @@ API token
   Note: MODX does not keep settings secret. Every logged-in manager user can
   read them, and [[++setting]] tags print them on the front end. Create each
   token with access to the buckets that use it only.
+
+Private buckets
+  Set bucket_access to Private and leave public_url empty for a bucket with
+  no public access (no custom domain, r2.dev turned off).
+    - The manager shows, previews and opens files through presigned links
+      on the R2 API domain that expire after signed_url_ttl seconds. Links
+      are reused for half that time so the browser can cache thumbnails.
+      Signing needs no request to R2.
+    - Thumbnails load the original file (resized previews need a public
+      URL), so images over private_thumb_max_mb show an icon.
+    - Nothing is published: image and file TVs output nothing for a
+      private source (a warning is logged), and media source URLs used by
+      other extras are empty outside the manager.
+    - Choosing a private file in a rich-text editor inserts its plain path,
+      not a link that would stop working after an hour.
 
 Folders
   R2 has no real folders. A folder is an empty "name/" marker object plus

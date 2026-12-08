@@ -9,8 +9,12 @@ before changing behaviour.
 
 ## Decisions already made (don't re-litigate)
 
-- v1 supports public buckets on a custom domain only. Private buckets and
-  presigned URLs come in a later release.
+- Public buckets are served from a custom domain. Private buckets
+  (`bucket_access` = private, since 1.1) are **manager-only**: presigned
+  GETs in the manager, nothing published (TV output empty, `getObjectUrl()`
+  false outside `mgr`, editors get plain paths). Front-end use only on
+  purpose, through the PHP API or snippets (M8), and snippets only for
+  sources with `snippet_access` on. Design: `design/M7.md`.
 - Minimums are MODX 3.0 and PHP 8.1.
 - `R2MediaSource` extends `modMediaSource` directly, not
   `modS3MediaSource`. It uses its own Flysystem adapter

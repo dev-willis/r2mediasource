@@ -219,6 +219,15 @@ $ok($copy !== null && ($copy->getPropertyList()['access_key_id'] ?? '') === 'SOU
 $ok($copy !== null && $copy->initialize() === false && isset($copy->getErrors()['secret_access_key']), 'the copy asks for the secret instead of using another token');
 $ok($stored($reload($id)) === $srcSecret, 'original keeps its secret');
 
+// 9. Switching a source to a private bucket on the edit page: public_url
+//    emptied, bucket_access private, through the same processor.
+$ok($saveFromEditPage($id, ['bucket_access' => 'private', 'public_url' => '']), 'switched to private through the edit page');
+$s = $reload($id);
+$ok($s->initialize() === true && $s->getConfig()?->private === true && $s->getConfig()->publicUrl === '', 'source is private, the emptied public URL stays empty' . json_encode($s->getErrors()));
+$ok(str_contains((string)$s->getObjectUrl('a.jpg'), 'X-Amz-Signature='), 'manager request gets a signed URL');
+$ok(($props9 = $s->getProperties()) && ($props9['bucket_access']['value'] ?? '') === 'private' && !str_starts_with($props9['bucket_access']['desc_trans'] ?? 'r2mediasource.', 'r2mediasource.'), 'bucket_access shown with a translated description');
+$ok($saveFromEditPage($id, ['bucket_access' => 'public', 'public_url' => 'https://media.example.com']) && $reload($id)->getConfig()?->private === false, 'switched back to public');
+
 $log = is_file($logFile) ? (string)file_get_contents($logFile, false, null, $logStart) : '';
 $ok(str_contains($log, 'is misconfigured: public_url'), 'misconfiguration logged with field name');
 $ok(!str_contains($log, $secret) && !str_contains($log, $srcSecret) && !str_contains($log, $newSecret), 'secrets never written to the error log');

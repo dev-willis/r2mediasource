@@ -22,6 +22,14 @@ final class SourceConfig
     public const MIN_MULTIPART_THRESHOLD_MB = 5;
     public const DEFAULT_MULTIPART_THRESHOLD_MB = 50;
     public const DEFAULT_MAX_RENAME_OBJECTS = 1000;
+    public const BUCKET_PUBLIC = 'public';
+    public const BUCKET_PRIVATE = 'private';
+    /** Seconds a presigned URL is valid. R2 allows 1 s to 7 days. */
+    public const DEFAULT_SIGNED_URL_TTL = 3600;
+    public const MIN_SIGNED_URL_TTL = 60;
+    public const MAX_SIGNED_URL_TTL = 604800;
+    /** Largest image (MB) a private source shows as a thumbnail; 0 shows none. */
+    public const DEFAULT_PRIVATE_THUMB_MAX_MB = 2;
     public const DEFAULT_ATTACHMENT_EXTENSIONS = 'html,htm,xhtml,shtml,xml,svg,svgz,js,mjs';
     /** S3/R2 object keys are limited to 1024 bytes; keep room for file names. */
     public const MAX_PREFIX_BYTES = 512;
@@ -40,6 +48,9 @@ final class SourceConfig
         public readonly int $multipartThresholdBytes,
         public readonly int $maxRenameObjects,
         public readonly array $attachmentExtensions,
+        public readonly bool $private = false,
+        public readonly int $signedUrlTtl = self::DEFAULT_SIGNED_URL_TTL,
+        public readonly int $privateThumbMaxBytes = self::DEFAULT_PRIVATE_THUMB_MAX_MB * 1024 * 1024,
     ) {
     }
 
@@ -72,15 +83,42 @@ final class SourceConfig
             $errors['prefix'] = 'r2mediasource.err_prefix';
         }
 
-        $publicUrl = self::normalizePublicUrl((string)($p['public_url'] ?? ''));
-        if ($publicUrl === null) {
-            $errors['public_url'] = 'r2mediasource.err_public_url';
+        $access = strtolower(trim((string)($p['bucket_access'] ?? self::BUCKET_PUBLIC)));
+        if (!in_array($access, [self::BUCKET_PUBLIC, self::BUCKET_PRIVATE], true)) {
+            $errors['bucket_access'] = 'r2mediasource.err_bucket_access';
         }
+        $private = $access === self::BUCKET_PRIVATE;
 
         $imageTransform = self::toBool($p['image_transform'] ?? false);
-        if ($imageTransform && $publicUrl !== null && self::isR2DevUrl($publicUrl)) {
-            // Image Transformations run on a Cloudflare zone; r2.dev is not one.
-            $errors['image_transform'] = 'r2mediasource.err_image_transform_r2dev';
+        if ($private) {
+            // A private source has no public URL; one filled in would suggest
+            // the files are public. Transformations need a public URL.
+            $publicUrl = '';
+            if (trim((string)($p['public_url'] ?? '')) !== '') {
+                $errors['public_url'] = 'r2mediasource.err_public_url_private';
+            }
+            if ($imageTransform) {
+                $errors['image_transform'] = 'r2mediasource.err_image_transform_private';
+            }
+        } else {
+            $publicUrl = self::normalizePublicUrl((string)($p['public_url'] ?? ''));
+            if ($publicUrl === null) {
+                $errors['public_url'] = 'r2mediasource.err_public_url';
+            }
+            if ($imageTransform && $publicUrl !== null && self::isR2DevUrl($publicUrl)) {
+                // Image Transformations run on a Cloudflare zone; r2.dev is not one.
+                $errors['image_transform'] = 'r2mediasource.err_image_transform_r2dev';
+            }
+        }
+
+        $signedTtl = self::toInt($p['signed_url_ttl'] ?? self::DEFAULT_SIGNED_URL_TTL);
+        if ($signedTtl === null || $signedTtl < self::MIN_SIGNED_URL_TTL || $signedTtl > self::MAX_SIGNED_URL_TTL) {
+            $errors['signed_url_ttl'] = 'r2mediasource.err_signed_url_ttl';
+        }
+
+        $thumbMax = self::toInt($p['private_thumb_max_mb'] ?? self::DEFAULT_PRIVATE_THUMB_MAX_MB);
+        if ($thumbMax === null || $thumbMax < 0 || $thumbMax > 1024) {
+            $errors['private_thumb_max_mb'] = 'r2mediasource.err_private_thumb_max_mb';
         }
 
         $ttl = self::toInt($p['listing_cache_ttl'] ?? self::DEFAULT_LISTING_CACHE_TTL);
@@ -115,6 +153,9 @@ final class SourceConfig
             attachmentExtensions: self::toExtensionList(
                 (string)($p['attachment_extensions'] ?? self::DEFAULT_ATTACHMENT_EXTENSIONS)
             ),
+            private: $private,
+            signedUrlTtl: $signedTtl,
+            privateThumbMaxBytes: $thumbMax * 1024 * 1024,
         );
     }
 

@@ -19,6 +19,7 @@ use R2MediaSource\Support\ErrorDescriber;
 use R2MediaSource\Support\ContentCheck;
 use R2MediaSource\Support\ListingCache;
 use R2MediaSource\Support\PathGuard;
+use R2MediaSource\Support\SigningWindow;
 use Throwable;
 use xPDO\xPDO;
 
@@ -256,11 +257,20 @@ class R2MediaSource extends modMediaSource
      */
     public function getBaseUrl($object = '')
     {
-        return $this->config ? $this->config->publicUrl . PathGuard::encodeForUrl($this->config->prefix) : '';
+        if (!$this->config || $this->config->private) {
+            return '';
+        }
+
+        return $this->config->publicUrl . PathGuard::encodeForUrl($this->config->prefix);
     }
 
     /**
      * Public URL of an object, with each path segment percent-encoded.
+     *
+     * Private sources: a presigned URL during manager requests, false
+     * anywhere else, so code that calls this on the front end cannot hand
+     * out links to private files by accident. Code that means to uses the
+     * PHP API.
      *
      * @param string $object path relative to the media source root
      * @return string|false
@@ -271,20 +281,60 @@ class R2MediaSource extends modMediaSource
         if ($path === null || $path === '') {
             return false;
         }
+        if ($this->config->private) {
+            return $this->isManagerRequest() ? ($this->managerSignedUrl($path) ?: false) : false;
+        }
 
         return $this->getBaseUrl() . PathGuard::encodeForUrl($path);
+    }
+
+    /**
+     * A presigned GET URL for the manager, the same for every request in a
+     * signing window so browsers can cache it; '' if it cannot be built.
+     */
+    private function managerSignedUrl(string $path): string
+    {
+        if (!$this->config || !$this->filesystem) {
+            return '';
+        }
+        $ttl = $this->config->signedUrlTtl;
+        $window = SigningWindow::for(time(), $ttl);
+        try {
+            return $this->r2()->presignedGetUrl($path, $window['start'], $ttl, [
+                'ResponseCacheControl' => 'private, max-age=' . $window['maxAge'],
+            ]);
+        } catch (Throwable $e) {
+            $this->xpdo->log(xPDO::LOG_LEVEL_ERROR, $this->logPrefix() . 'could not sign a URL for "' . $path . '": ' . ErrorDescriber::describe($e));
+
+            return '';
+        }
+    }
+
+    private function isManagerRequest(): bool
+    {
+        return $this->xpdo->context !== null && $this->xpdo->context->get('key') === 'mgr';
     }
 
     /**
      * URL of an image for display in the manager at about $width x $height:
      * resized by Cloudflare Image Transformations when image_transform is on
      * and the format can be resized, otherwise the public URL of the original.
+     *
+     * Private sources: a presigned URL of the original, or '' (no preview)
+     * when $size is known and above private_thumb_max_mb.
      */
-    public function imageUrl(string $path, int $width, int $height): string
+    public function imageUrl(string $path, int $width, int $height, ?int $size = null): string
     {
         $normalized = $this->config ? PathGuard::tryNormalize($path) : null;
         if ($normalized === null || $normalized === '') {
             return '';
+        }
+        if ($this->config->private) {
+            if ($size !== null && $size > $this->config->privateThumbMaxBytes) {
+                return '';
+            }
+
+            return (string)$this->getObjectUrl($normalized);
         }
         if ($this->config->imageTransform && in_array(self::extension($normalized), self::TRANSFORMABLE_EXTENSIONS, true)) {
             return $this->config->transformUrl($normalized, $width, $height);
@@ -305,6 +355,13 @@ class R2MediaSource extends modMediaSource
         $value = trim((string)$value);
         if ($value === '' || preg_match('#^https?://#i', $value)) {
             return $value;
+        }
+        if ($this->config?->private) {
+            // Private files are not published by templates (1.1 decision);
+            // the r2Url snippet or the PHP API can, when that is intended.
+            $this->logOnce('private-output', 'is private: TV output is empty. Use the r2Url snippet or the PHP API to link to private files.', xPDO::LOG_LEVEL_WARN);
+
+            return '';
         }
 
         return $this->getObjectUrl($value) ?: '';
@@ -423,6 +480,9 @@ class R2MediaSource extends modMediaSource
             $name = basename($file);
             $ext = self::extension($file);
             $url = (string)$this->getObjectUrl($file);
+            // Private: url/urlAbsolute are the plain path, so nothing saves
+            // an expiring link; urlExternal ("open") gets the signed URL.
+            $stored = $this->config->private ? $file : $url;
             $node = [
                 'id' => rawurlencode($file),
                 'sid' => $this->get('id'),
@@ -435,16 +495,15 @@ class R2MediaSource extends modMediaSource
                 'path' => $file,
                 'pathRelative' => $file,
                 'directory' => '',
-                'url' => $url,
+                'url' => $stored,
                 'urlExternal' => $url,
-                'urlAbsolute' => $url,
+                'urlAbsolute' => $stored,
                 'file' => rawurlencode($file),
             ];
             $node['menu'] = ['items' => $this->getListFileContextMenu($file, false, $node)];
             if (!$properties['hideTooltips']) {
                 $node['qtip'] = in_array($ext, $imageExtensions, true)
-                    ? '<img src="' . self::html($this->imageUrl($file, $previewWidth, $previewHeight)) . '" width="' . $previewWidth . '" height="' . $previewHeight
-                        . '" style="object-fit:contain" loading="lazy" alt="' . self::html($name) . '">'
+                    ? self::tooltipImage($this->imageUrl($file, $previewWidth, $previewHeight, $f->fileSize()), $previewWidth, $previewHeight, $name)
                     : '';
             }
             $nodes[] = $node;
@@ -486,7 +545,10 @@ class R2MediaSource extends modMediaSource
             $file = $f->path();
             $ext = self::extension($file);
             $url = (string)$this->getObjectUrl($file);
-            $isImage = in_array($ext, $imageExtensions, true);
+            $size = $f->fileSize();
+            $thumb = in_array($ext, $imageExtensions, true) ? $this->imageUrl($file, $thumbWidth, $thumbHeight, $size) : '';
+            // Private images over private_thumb_max_mb get the file icon.
+            $isImage = $thumb !== '';
             $rows[] = [
                 'id' => $file,
                 'sid' => $this->get('id'),
@@ -494,15 +556,16 @@ class R2MediaSource extends modMediaSource
                 'name' => basename($file),
                 'cls' => 'icon-' . $ext,
                 'preview' => $isImage ? 1 : 0,
-                'image' => $isImage ? $this->imageUrl($file, $width, $height) : '',
+                'image' => $isImage ? $this->imageUrl($file, $width, $height, $size) : '',
                 'image_width' => $width,
                 'image_height' => $height,
-                'thumb' => $isImage ? $this->imageUrl($file, $thumbWidth, $thumbHeight) : '',
+                'thumb' => $thumb,
                 'thumb_width' => $thumbWidth,
                 'thumb_height' => $thumbHeight,
                 'url' => $file,
                 'relativeUrl' => $file,
-                'fullRelativeUrl' => $baseUrl . PathGuard::encodeForUrl($file),
+                // Editors insert this: never an expiring link (private: the path).
+                'fullRelativeUrl' => $this->config->private ? $file : $baseUrl . PathGuard::encodeForUrl($file),
                 'ext' => $ext,
                 'pathname' => $file,
                 'pathRelative' => rawurlencode($file),
@@ -510,7 +573,7 @@ class R2MediaSource extends modMediaSource
                 'disabled' => false,
                 'leaf' => true,
                 'page' => null,
-                'size' => $f->fileSize() ?? 0,
+                'size' => $size ?? 0,
                 'menu' => $this->getListFileContextMenu($file, false, ['urlExternal' => $url]),
             ];
         }
@@ -1327,6 +1390,12 @@ class R2MediaSource extends modMediaSource
         return false;
     }
 
+    private static function tooltipImage(string $src, int $width, int $height, string $name): string
+    {
+        return $src === '' ? '' : '<img src="' . self::html($src) . '" width="' . $width . '" height="' . $height
+            . '" style="object-fit:contain" loading="lazy" alt="' . self::html($name) . '">';
+    }
+
     private function r2(): R2Adapter
     {
         return $this->adapter;
@@ -1425,13 +1494,13 @@ class R2MediaSource extends modMediaSource
      * Configuration problems are logged once per source per request: the
      * front end initializes the source for every TV it outputs.
      */
-    private function logOnce(string $kind, string $message): void
+    private function logOnce(string $kind, string $message, int $level = xPDO::LOG_LEVEL_ERROR): void
     {
         static $logged = [];
         $key = $kind . ':' . $this->get('id') . ':' . $message;
         if (!isset($logged[$key])) {
             $logged[$key] = true;
-            $this->xpdo->log(xPDO::LOG_LEVEL_ERROR, $this->logPrefix() . $message);
+            $this->xpdo->log($level, $this->logPrefix() . $message);
         }
     }
 
@@ -1467,9 +1536,15 @@ class R2MediaSource extends modMediaSource
                 ['name' => 'r2mediasource.jurisdiction.fedramp', 'value' => 'fedramp'],
             ]),
             'bucket' => $own('bucket', 'textfield', ''),
+            'bucket_access' => $own('bucket_access', 'list', SourceConfig::BUCKET_PUBLIC, [
+                ['name' => 'r2mediasource.bucket_access.public', 'value' => SourceConfig::BUCKET_PUBLIC],
+                ['name' => 'r2mediasource.bucket_access.private', 'value' => SourceConfig::BUCKET_PRIVATE],
+            ]),
             'prefix' => $own('prefix', 'textfield', ''),
             'public_url' => $own('public_url', 'textfield', ''),
             'image_transform' => $own('image_transform', 'combo-boolean', false),
+            'signed_url_ttl' => $own('signed_url_ttl', 'numberfield', SourceConfig::DEFAULT_SIGNED_URL_TTL),
+            'private_thumb_max_mb' => $own('private_thumb_max_mb', 'numberfield', SourceConfig::DEFAULT_PRIVATE_THUMB_MAX_MB),
             'listing_cache_ttl' => $own('listing_cache_ttl', 'numberfield', SourceConfig::DEFAULT_LISTING_CACHE_TTL),
             'multipart_threshold' => $own('multipart_threshold', 'numberfield', SourceConfig::DEFAULT_MULTIPART_THRESHOLD_MB),
             'max_rename_objects' => $own('max_rename_objects', 'numberfield', SourceConfig::DEFAULT_MAX_RENAME_OBJECTS),

@@ -10,16 +10,18 @@
 | – | Per-source API tokens, two-bucket tests, first live test | committed `b1e4e12` |
 | 4 | Content-type policy | done: headers in M3, the content check in M5 |
 | 5 | Listing cache, image transforms, multipart uploads and copies, content check | committed `bb4e49b`; design in `design/M5.md` |
-| 6 | Build, docs, tests polish, release 1.0.0-pl | committed ("Milestone 6: …"), tagged `v1.0.0-pl`, GitHub release |
+| 6 | Build, docs, tests polish, release 1.0.0-pl | committed `f559d8c`, tagged `v1.0.0-pl`, GitHub release |
+| 7 | Private buckets (manager-only, presigned URLs) | built and tested against the fake, **not committed**; live test waits on David's private bucket |
+| 8 | PHP API and snippets | designed (`design/M7.md`), not started |
 
 ## Environment
 
 - **The DDEV database is intact.** If it looks empty, run `ddev describe`
   and start DDEV before assuming data loss (DDEV being stopped was the cause
   once before).
-- **Last full results (2026-12-07):** 35/41/61/140 checks
-  (config/manager/browse/write), all passing; package test passing in both
-  scenarios; `live.test.php 81 r2ms-test
+- **Last full results (2026-12-07):** 46/46/82/140 checks
+  (config/manager/browse/write), all passing; package test passing in
+  both scenarios (1.0.0-pl); `live.test.php 81 r2ms-test
   --write` passing, including a 12 MiB multipart upload and a resized
   thumbnail from Cloudflare Image Transformations.
 - **Remote:** public GitHub repo https://github.com/dev-willis/r2mediasource (public since 2026-12-07)
@@ -30,13 +32,33 @@
 
 ## Open items, in order
 
-1. **MODX extras repository:** David submits
-   `_packages/r2mediasource-1.0.0-pl.transport.zip` (also attached to the
-   GitHub release `v1.0.0-pl`) at extras.modx.com.
-2. **Moves between two real buckets** (T-044): needs a second bucket and
-   token. Covered against the fake only.
-3. **Copies over 5 GiB** are tested against the fake only (a live test would
-   need a > 5 GiB object).
+1. **Private live test (M7):** David turns public access off on a second
+   bucket and creates a media source for it (bucket_access Private, empty
+   public_url, its own token). Then run
+   `live.test.php <id> --write` and commit "Milestone 7".
+2. **M8:** PHP API (`R2MediaSource\Api`) and the `r2Url`/`r2List` snippets,
+   per `design/M7.md`, with `snippet_access` gating private sources.
+3. **MODX extras repository:** David submits the 1.0.0-pl zip.
+4. **Moves between two real buckets** (T-044): the second bucket can serve
+   here too.
+5. **Copies over 5 GiB** are tested against the fake only.
+
+## Milestone 7 (2026-12-07)
+
+- `bucket_access`, `signed_url_ttl`, `private_thumb_max_mb` properties.
+- Manager URLs for private sources are presigned GETs signed at the start of
+  a half-TTL window (`Support/SigningWindow`), with a signed
+  `response-cache-control: private, max-age=<TTL/2>`: the same URL for every
+  request in the window, so browsers cache thumbnails.
+- Live probe (2026-12-07): R2 honours signed `response-*` overrides; expired
+  URLs give 403 ExpiredRequest.
+- Test gotchas: core's `setProperties(..., true)` merge ignores values equal
+  to the default (an emptied `public_url` stays), so browse.test's private
+  checks save the full property list. `$modx->switchContext()` reloads the
+  settings and drops in-memory `setOption()` values (the test token).
+- live.test.php now checks headers with a one-byte ranged GET (a HEAD does
+  not match a presigned GET's signature) and adds its cache-buster only to
+  unsigned URLs.
 
 ## Milestone 6 (2026-12-07)
 

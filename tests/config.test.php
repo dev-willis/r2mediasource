@@ -122,4 +122,20 @@ $ok(C::fromProperties(['image_transform' => '0', 'public_url' => 'https://pub-ab
 $ok(C::isR2DevUrl('https://PUB-1.R2.DEV/x') && !C::isR2DevUrl('https://r2.dev.example.com/') && !C::isR2DevUrl('https://notr2.dev.example.com/'), 'r2.dev detection: host suffix only, any case');
 $t = C::fromProperties(['image_transform' => '1', 'public_url' => 'https://img.example.com/media/', 'prefix' => 'a b/'] + $good0);
 $ok($t->transformUrl('c/d#e.jpg', 120, 0) === 'https://img.example.com/cdn-cgi/image/width=120,height=1,fit=scale-down,format=auto/media/a%20b/c/d%23e.jpg', 'transformUrl: path and prefix encoded, sizes at least 1');
+// Private buckets.
+$priv = ['bucket_access' => 'private', 'public_url' => ''] + $good0;
+$pc = C::fromProperties($priv);
+$ok($pc->private && $pc->publicUrl === '' && $pc->signedUrlTtl === 3600 && $pc->privateThumbMaxBytes === 2 * 1024 * 1024, 'private source: no public URL needed; defaults 3600 s and 2 MB');
+$ok(!C::fromProperties($good0)->private && C::fromProperties(['bucket_access' => ' PUBLIC '] + $good0)->publicUrl === 'https://media.example.com/', 'public is the default; value trimmed, any case');
+$errorsFor = static function (array $p): array { try { C::fromProperties($p); return []; } catch (E $e) { return array_keys($e->errors); } };
+$ok($errorsFor(['bucket_access' => 'secret'] + $good0) === ['bucket_access'], 'unknown bucket_access refused');
+$ok($errorsFor(['bucket_access' => 'private'] + $good0) === ['public_url'], 'private with a public URL refused (it would look public)');
+$ok($errorsFor(['image_transform' => '1'] + $priv) === ['image_transform'], 'private with image_transform refused');
+$ok($errorsFor(['signed_url_ttl' => '59'] + $priv) === ['signed_url_ttl'] && $errorsFor(['signed_url_ttl' => '604801'] + $priv) === ['signed_url_ttl'] && $errorsFor(['signed_url_ttl' => 'x'] + $priv) === ['signed_url_ttl'], 'signed_url_ttl outside 60..604800 refused');
+$ok(C::fromProperties(['signed_url_ttl' => '604800', 'private_thumb_max_mb' => '0'] + $priv)->privateThumbMaxBytes === 0, '7 days and 0 MB accepted');
+$ok($errorsFor(['private_thumb_max_mb' => '-1'] + $priv) === ['private_thumb_max_mb'] && $errorsFor(['private_thumb_max_mb' => '1025'] + $priv) === ['private_thumb_max_mb'], 'private_thumb_max_mb outside 0..1024 refused');
+$w = R2MediaSource\Support\SigningWindow::for(1_000_000_123, 3600);
+$ok($w === ['start' => 999_999_000, 'expires' => 1_000_002_600, 'maxAge' => 1800], 'signing window: start rounded down to half the TTL');
+$ok(R2MediaSource\Support\SigningWindow::for(1_000_000_799, 3600)['start'] === 999_999_000 && R2MediaSource\Support\SigningWindow::for(1_000_000_800, 3600)['start'] === 1_000_000_800, 'same start within a window, next window after half the TTL');
+$ok(R2MediaSource\Support\SigningWindow::for(5, 1)['expires'] === 6, 'a 1 s TTL still works');
 echo $fail ? "\n$fail FAILED\n" : "\nALL PASSED\n"; exit($fail ? 1 : 0);

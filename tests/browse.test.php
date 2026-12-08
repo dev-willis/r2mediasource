@@ -182,6 +182,78 @@ $s = $withProps(['image_transform' => true, 'public_url' => 'https://pub-0123456
 $ok($s->initialize() === false && isset($s->getErrors()['image_transform']), 'image_transform with an r2.dev public URL is a configuration error');
 $ok($fake->requests === [], 'building preview URLs makes no requests');
 
+// --- Private buckets: manager links are presigned, nothing published ----------------
+$fake->put('site/vault/small.jpg', 'jpg', 'image/jpeg', 2048)
+    ->put('site/vault/huge.jpg', 'jpg', 'image/jpeg', 5 * 1024 * 1024)
+    ->put('site/vault/doc.pdf', 'pdf', 'application/pdf', 100);
+$query = static function (string $url): array {
+    parse_str((string)parse_url($url, PHP_URL_QUERY), $q);
+
+    return $q;
+};
+// Saves the whole property list (as the edit page does), not a merge: core's
+// merge ignores values equal to the default, such as an emptied public_url.
+$withProps = static function (array $props) use ($modx, $sourceId, $fake): R2MediaSource {
+    /** @var R2MediaSource $s */
+    $s = $modx->getObject(modMediaSource::class, $sourceId);
+    $current = array_map(static fn ($p) => is_array($p) ? ($p['value'] ?? '') : $p, $s->getProperties());
+    $s->setProperties(array_merge($current, $props));
+    $s->setHttpHandler($fake);
+    $s->initialize();
+    $fake->reset();
+
+    return $s;
+};
+$private = ['bucket_access' => 'private', 'public_url' => ''];
+$s = $withProps($private);
+$ok($s->hasErrors() === false && $s->getConfig()?->private === true, 'private source initializes without a public URL' . json_encode($s->getErrors()));
+$url = (string)$s->getObjectUrl('vault/small.jpg');
+$q = $query($url);
+$ok(str_starts_with($url, "https://{$account}.r2.cloudflarestorage.com/test-bucket/site/vault/small.jpg?"), 'manager URL is a presigned S3 endpoint URL for the right key: ' . strtok($url, '?'));
+$ok(($q['X-Amz-Algorithm'] ?? '') === 'AWS4-HMAC-SHA256' && ($q['X-Amz-Expires'] ?? '') === '3600' && isset($q['X-Amz-Signature']) && str_starts_with($q['X-Amz-Credential'] ?? '', 'FAKEKEYID/'), 'signed with SigV4, valid for signed_url_ttl (3600 s)');
+$start = DateTimeImmutable::createFromFormat('Ymd\THis\Z', $q['X-Amz-Date'] ?? '', new DateTimeZone('UTC'))?->getTimestamp() ?? 0;
+$ok($start % 1800 === 0 && time() - $start < 1800 && time() - $start >= 0, 'signed at the start of the current half-TTL window, so it is valid for at least 30 more minutes');
+$ok(($q['response-cache-control'] ?? '') === 'private, max-age=1800', 'browser may cache it for the rest of the window (signed in)');
+$ok($s->getObjectUrl('vault/small.jpg') === $url && $withProps($private)->getObjectUrl('vault/small.jpg') === $url, 'the same URL on the next call and the next request: browser cache works');
+$ok($s->getObjectUrl('../etc/passwd') === false && $s->getBaseUrl() === '', 'traversal refused; no base URL');
+
+$fake->reset();
+$s = $withProps($private);
+$grid = $s->getObjectsInContainer('vault');
+$row = static fn (string $name) => array_values(array_filter($grid, static fn ($r) => $r['name'] === $name))[0] ?? [];
+$small = $row('small.jpg');
+$huge = $row('huge.jpg');
+$ok(($small['thumb'] ?? '') === $url && str_contains($small['image'] ?? '', 'X-Amz-Signature=') && ($small['preview'] ?? 0) === 1, 'grid thumbnail and preview are presigned URLs');
+$ok(($huge['thumb'] ?? 'x') === '' && ($huge['image'] ?? 'x') === '' && ($huge['preview'] ?? 1) === 0, 'image over private_thumb_max_mb (2 MB) gets the file icon, not a 5 MB download');
+$ok(($small['fullRelativeUrl'] ?? '') === 'vault/small.jpg' && ($small['url'] ?? '') === 'vault/small.jpg', 'editors get the plain path, never an expiring link');
+$tree = $s->getContainerList('vault/');
+$node = static fn (string $name) => array_values(array_filter($tree, static fn ($n) => ($n['path'] ?? '') === 'vault/' . $name))[0] ?? [];
+$ok(($node('small.jpg')['url'] ?? '') === 'vault/small.jpg' && ($node('small.jpg')['urlAbsolute'] ?? '') === 'vault/small.jpg' && ($node('small.jpg')['urlExternal'] ?? '') === $url, 'tree: stored URLs are paths, "open" gets the signed URL');
+$ok(str_contains($node('small.jpg')['qtip'] ?? '', 'X-Amz-Signature=') && ($node('huge.jpg')['qtip'] ?? 'x') === '', 'tree tooltip signed; none for the big image');
+$ok(str_contains($node('doc.pdf')['urlExternal'] ?? '', 'site/vault/doc.pdf?'), 'non-images can be opened through a signed URL too');
+$ok($fake->count('HEAD') === 0 && $fake->count('GET') === 0 && $fake->count('LIST') > 0, 'signing makes no requests: listing only');
+
+$ok($s->prepareSrcForThumb('vault/small.jpg') === $url && $s->prepareSrcForThumb('vault/logo.svg') === '', 'TV preview (server-side phpThumb) gets a signed URL; SVG still none');
+$ok($s->prepareOutputUrl('vault/small.jpg') === '' && $s->prepareOutputUrl('https://cdn.example.org/x.jpg') === 'https://cdn.example.org/x.jpg', 'front-end TV output of a private file is empty; absolute values kept');
+
+$modx->switchContext('web');
+$ok($s->getObjectUrl('vault/small.jpg') === false && $s->imageUrl('vault/small.jpg', 10, 10) === '', 'outside the manager no signed URL is handed out');
+$modx->switchContext('mgr');
+// Switching contexts reloads the settings: the in-memory test token is gone.
+$modx->setOption(CredentialResolver::SETTING_ACCESS_KEY_ID, 'FAKEKEYID');
+$modx->setOption(CredentialResolver::SETTING_SECRET_ACCESS_KEY, $secret);
+
+$s = $withProps($private + ['signed_url_ttl' => 600, 'private_thumb_max_mb' => 0]);
+$q = $query((string)$s->getObjectUrl('vault/small.jpg'));
+$ok(($q['X-Amz-Expires'] ?? '') === '600' && ($q['response-cache-control'] ?? '') === 'private, max-age=300', 'signed_url_ttl 600: valid 600 s, cached 300 s');
+$grid = $s->getObjectsInContainer('vault');
+$ok(array_filter(array_column($grid, 'thumb')) === [], 'private_thumb_max_mb 0: no image thumbnails at all');
+
+$s = $withProps(['bucket_access' => 'private', 'public_url' => 'https://media.example.com']);
+$ok($s->initialize() === false && isset($s->getErrors()['public_url']), 'private with a public URL is a configuration error');
+$s = $withProps(['bucket_access' => 'private', 'public_url' => '', 'image_transform' => true]);
+$ok($s->initialize() === false && isset($s->getErrors()['image_transform']), 'private with image_transform is a configuration error');
+
 // --- Listing limit: exactly at the limit is complete; one more is truncated ------------
 // Files plus one folder: MAX-1 files = exactly MAX entries; MAX files = one too many.
 foreach ([R2MediaSource::MAX_LIST_ENTRIES - 1 => false, R2MediaSource::MAX_LIST_ENTRIES => true] as $n => $expectTruncated) {

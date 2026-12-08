@@ -1,8 +1,8 @@
 # R2MediaSource for MODX 3
 
-A MODX 3 extra that adds **Cloudflare R2** as a media source type, for public
-buckets served from a custom domain. Private buckets (presigned URLs) are
-planned for a later release.
+A MODX 3 extra that adds **Cloudflare R2** as a media source type: public
+buckets served from a custom domain, and private buckets that are managed in
+the manager only (presigned links that expire).
 
 Requires MODX 3.0+ and PHP 8.1+ with the sodium, fileinfo, mbstring and curl
 extensions. It uses the AWS SDK and Flysystem that ship with MODX
@@ -11,8 +11,8 @@ core, so the package contains no `vendor/` directory.
 > **Status: 1.0.0-pl.** Browsing, previews, viewing, downloading, uploads,
 > folders, editing, renaming, moving and deleting, with a folder listing
 > cache, optional resized previews (Cloudflare Image Transformations) and
-> multipart uploads and copies. Private buckets (presigned URLs) are planned
-> for a later release.
+> multipart uploads and copies. **1.1 in progress:** private buckets (done,
+> M7), then a PHP API and snippets (M8).
 
 ## Why not the core S3 media source?
 
@@ -36,6 +36,7 @@ Flysystem API directly as well as the media source methods.
 | Page that outputs R2 image/file TVs | none (no S3 client is even built) |
 | Open a folder (tree or grid) | 1 `ListObjectsV2` per 1000 entries; none if listed within `listing_cache_ttl` (default 60 s) and nothing was written to the bucket since |
 | Manager thumbnails and previews | none to R2; with `image_transform`, the browser loads resized copies from `/cdn-cgi/image/` |
+| Private bucket: links in the manager | none: presigned locally; the browser then GETs the file from the R2 API domain |
 | View or download a file | 1 `HEAD` + 1 `GET` |
 | Upload or create a file | 1 `HEAD` (exists check) + 1 `PUT` |
 | Upload over `multipart_threshold` (default 50 MB), *p* parts | 1 `HEAD` + `CreateMultipartUpload` + *p* `UploadPart` (3 in parallel) + `CompleteMultipartUpload`; on failure `AbortMultipartUpload` |
@@ -65,7 +66,7 @@ core/components/r2mediasource/
   src/Flysystem/            R2 adapter (no ACLs, listing-based metadata)
   src/Sources/              the media source class and its xPDO map
   src/Support/              path checks, error descriptions, listing cache,
-                            content check
+                            content check, signing windows
   lexicon/ docs/
 ```
 
@@ -187,6 +188,12 @@ database.)
   through an R2 source replaces the token.
 - `image_transform` URLs are built from integers and the encoded object path
   only; no input reaches the option string.
+- **Private buckets** publish nothing: TV output is empty and
+  `getObjectUrl()` returns false outside the `mgr` context, so other extras
+  cannot hand out links by accident. Manager links are presigned GETs on the
+  R2 API domain, valid for `signed_url_ttl`; the URL fields editors insert
+  (`fullRelativeUrl`, `urlAbsolute`) are plain paths, never expiring links.
+  Signed response overrides are limited to `Cache-Control`.
 
 ## License
 

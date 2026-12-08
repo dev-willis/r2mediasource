@@ -1,5 +1,14 @@
 Changelog for R2MediaSource
 
+Unreleased (1.1.0)
+====================================
+- Private buckets (bucket_access = private): the manager browses,
+  previews and opens files through presigned links that expire
+  (signed_url_ttl, default 1 hour) and are reused for half that time so
+  thumbnails stay in the browser cache. Images over private_thumb_max_mb
+  show an icon. Nothing is published: TVs output nothing, getObjectUrl()
+  is false outside the manager, and editors insert plain paths
+
 R2MediaSource 1.0.0-pl
 ====================================
 - First stable release
