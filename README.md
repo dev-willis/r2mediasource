@@ -11,8 +11,9 @@ core, so the package contains no `vendor/` directory.
 > **Status: 1.0.0-pl.** Browsing, previews, viewing, downloading, uploads,
 > folders, editing, renaming, moving and deleting, with a folder listing
 > cache, optional resized previews (Cloudflare Image Transformations) and
-> multipart uploads and copies. **1.1 (unreleased):** private buckets
-> (manager-only), a PHP API and the `r2Url`/`r2List` snippets.
+> multipart uploads and copies. **1.1.0-pl:** private buckets
+> (manager-only), a PHP API with direct uploads, and the `r2Url`/`r2List`
+> snippets.
 
 ## Why not the core S3 media source?
 
@@ -44,6 +45,9 @@ Flysystem API directly as well as the media source methods.
 | Rename or move a file | `HEAD`s + 1 `CopyObject` + 1 `DeleteObject` |
 | … over 5 GiB | `HEAD`s + `CreateMultipartUpload` + 1 `UploadPartCopy` per 512 MiB + `CompleteMultipartUpload` + 1 `DeleteObject` |
 | Rename, move or delete a folder of *n* objects | ⌈*n*/1000⌉ `ListObjectsV2` + *n* `CopyObject` (8 in parallel; files over 5 GiB in parts, one after another) + ⌈*n*/1000⌉ `DeleteObjects` |
+| API: presigned upload URLs (`signedUploadUrl`, `signedPartUrl`) | none: signed locally; the client then PUTs straight to R2 |
+| API: `startUpload` / `completeUpload` / `abortUpload` | 1 request each (`CreateMultipartUpload` / `CompleteMultipartUpload` / `AbortMultipartUpload`) |
+| API: `verify()` after a direct upload | 1 ranged `GET` of 64 bytes (image extensions) or 1 `HEAD` |
 | Any write | also empties the bucket's cached listings (no request) |
 | Any ACL call | never |
 
@@ -75,6 +79,55 @@ $files->deleteFolder('archive');                // limited by max_rename_objects
 
 try { … } catch (R2Exception $e) { $e->reason; }  // stable reason, see the class constants
 ```
+
+### Direct uploads
+
+A client (usually a browser) uploads straight to R2 with presigned URLs, so
+the file never passes through PHP. **Your code decides who may upload**: the
+API checks no user. It applies the path and extension rules of `write()`,
+and fixes Content-Type and disposition (from the name) so the uploader
+cannot change them.
+
+```php
+// One PUT (up to 5 GiB)
+$up = $files->signedUploadUrl('uploads/photo.jpg', ttl: 900, overwrite: false, size: 48213);
+// ['url' => 'https://<account>.r2.cloudflarestorage.com/…', 'method' => 'PUT',
+//  'headers' => ['Content-Type' => 'image/jpeg', 'If-None-Match' => '*']]
+// … the client sends the body with exactly these headers …
+$files->verify('uploads/photo.jpg');            // true, false (not there yet), or throws
+
+// Multipart
+$id = $files->startUpload('video/talk.mp4', overwrite: false);
+$part = $files->signedPartUrl('video/talk.mp4', $id, 1);   // same shape; 1..10000
+// … the client PUTs each part and keeps its ETag response header …
+$files->completeUpload('video/talk.mp4', $id, [['partNumber' => 1, 'etag' => '"…"'], …], overwrite: false);
+$files->verify('video/talk.mp4');
+$files->abortUpload('video/talk.mp4', $id);     // to give up; already gone is not an error
+```
+
+- **Send the returned headers unchanged.** They are part of the signature
+  (as is the size, when given), so R2 answers 403 `SignatureDoesNotMatch`
+  for any other value. The AWS SDK's own presigning leaves these headers
+  out, so this extra signs them itself (`src/Client/UploadSigner.php`).
+- **`overwrite: false`** is enforced by R2 when the upload arrives
+  (`If-None-Match: *`, 412 if the file exists). For multipart it counts at
+  `completeUpload()` (R2 does not keep it from the start), which then aborts
+  the upload and throws `exists`; `startUpload()` checks early as well.
+- **`size`** makes R2 accept exactly that many bytes; it is checked against
+  `upload_maxsize` (`too_large`). Without it, the holder of the URL can upload
+  up to 5 GiB until `verify()` runs.
+- **Call `verify()` after every direct upload.** Until then the content
+  check has not run (an image name can hold anything, though always with
+  the signed type and disposition) and listings may not show the file: a
+  single PUT bypasses the listing cache. `verify()` empties the cache, and
+  deletes the file and throws if an image doesn't match its extension
+  (`content_mismatch`) or the file is over `upload_maxsize` (`too_large`).
+  `completeUpload()` empties the cache too.
+- **Multipart parts must be equal in size** (except the last), at least
+  5 MiB, at most 10,000 of them: R2's rule. `completeUpload()` throws
+  `invalid_argument` otherwise, with R2's error code in the log.
+- Upload URLs live 15 minutes by default (1 s–7 days), counted from now.
+- Browsers need a CORS rule on the bucket (readme.txt, "Direct uploads").
 
 - **Trust:** the API is for code the site owner installs. It does not check
   the current user's permissions or media source policies, but always
@@ -234,6 +287,9 @@ database.)
   through an R2 source replaces the token.
 - `image_transform` URLs are built from integers and the encoded object path
   only; no input reaches the option string.
+- **Direct uploads** (API) are authorized by the calling code. The URLs
+  only allow the one file, with the type and disposition of its name signed
+  in; the content check runs in `verify()`, which deletes files that fail.
 - **Private buckets** publish nothing: TV output is empty and
   `getObjectUrl()` returns false outside the `mgr` context, so other extras
   cannot hand out links by accident. Manager links are presigned GETs on the

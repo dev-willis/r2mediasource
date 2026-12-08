@@ -2,11 +2,15 @@
 
 namespace R2MediaSource\Tests;
 
+use Aws\Credentials\Credentials;
 use GuzzleHttp\Exception\RequestException;
 use GuzzleHttp\Promise\Create;
 use GuzzleHttp\Promise\PromiseInterface;
+use GuzzleHttp\Psr7\Query;
+use GuzzleHttp\Psr7\Request;
 use GuzzleHttp\Psr7\Response;
 use Psr\Http\Message\RequestInterface;
+use R2MediaSource\Client\UploadSigner;
 
 /**
  * In-process stand-in for R2's S3 API, used as the S3 client's http_handler.
@@ -18,6 +22,13 @@ use Psr\Http\Message\RequestInterface;
  * and records every request. Like R2, it refuses a multipart upload whose
  * parts (other than the last) differ in size or are under 5 MiB. Anything
  * else gets 501, so unexpected calls (ACLs, bucket checks) show up.
+ *
+ * Presigned requests (X-Amz-Signature in the query) are refused once
+ * expired (403 ExpiredRequest), and, after checkSignatures(), unless the
+ * signature matches the request's signed headers (403 SignatureDoesNotMatch).
+ * Like R2 it honours If-None-Match: * on PutObject and
+ * CompleteMultipartUpload (412), checks part ETags on completion, and
+ * answers ranged GETs (206, or 416 for an empty object).
  */
 final class FakeR2
 {
@@ -33,6 +44,8 @@ final class FakeR2
     private array $uploads = [];
     private int $nextUpload = 1;
     private const MIN_PART = 5 * 1024 * 1024;
+    private ?string $keyId = null;
+    private ?string $secret = null;
 
     public function __construct(
         public readonly string $host,
@@ -77,6 +90,33 @@ final class FakeR2
         $this->failures[$prefix] = $status;
 
         return $this;
+    }
+
+    /** Checks presigned signatures with these credentials (as R2 would). */
+    public function checkSignatures(string $keyId, string $secret): self
+    {
+        $this->keyId = $keyId;
+        $this->secret = $secret;
+
+        return $this;
+    }
+
+    /**
+     * Sends a request the way a browser holding a presigned URL would:
+     * recorded like the SDK's, answered without an exception.
+     */
+    public function send(string $method, string $url, array $headers = [], string $body = ''): Response
+    {
+        $request = new Request($method, $url, $headers + ($body !== '' ? ['Content-Length' => (string)strlen($body)] : []), $body);
+        $this->requests[] = $request;
+
+        return $this->respond($request);
+    }
+
+    /** The error code of a response, or '' */
+    public static function code(Response $response): string
+    {
+        return preg_match('#<Code>([^<]+)#', (string)$response->getBody(), $m) ? $m[1] : '';
     }
 
     public function reset(): void
@@ -164,6 +204,9 @@ final class FakeR2
         if ($key === "\0wrong-bucket") {
             return $this->error(404, 'NoSuchBucket');
         }
+        if (($refused = $this->presignCheck($r, $query)) !== null) {
+            return $refused;
+        }
         foreach ($this->failures as $prefix => $status) {
             if (str_starts_with($key !== '' ? $key : ($query['prefix'] ?? ''), $prefix)) {
                 return $this->error($status, $status === 403 ? 'AccessDenied' : 'InternalError');
@@ -219,6 +262,9 @@ final class FakeR2
                 return new Response(200, ['Content-Type' => 'application/xml'], '<?xml version="1.0" encoding="UTF-8"?><CopyObjectResult><ETag>"x"</ETag><LastModified>'
                     . gmdate('Y-m-d\TH:i:s.000\Z') . '</LastModified></CopyObjectResult>');
             }
+            if ($r->getHeaderLine('If-None-Match') === '*' && isset($this->objects[$key])) {
+                return $this->error(412, 'PreconditionFailed');
+            }
             $body = (string)$r->getBody();
             $this->objects[$key] = [
                 'body' => $body,
@@ -240,6 +286,19 @@ final class FakeR2
             $o = $this->objects[$key] ?? null;
             if ($o === null) {
                 return $r->getMethod() === 'HEAD' ? new Response(404) : $this->error(404, 'NoSuchKey');
+            }
+            if ($r->getMethod() === 'GET' && preg_match('/^bytes=(\d+)-(\d+)$/', $r->getHeaderLine('Range'), $m)) {
+                if ($o['size'] === 0 || (int)$m[1] >= $o['size']) {
+                    return $this->error(416, 'InvalidRange');
+                }
+                $last = min((int)$m[2], $o['size'] - 1);
+                $part = substr($o['body'], (int)$m[1], $last - (int)$m[1] + 1);
+
+                return new Response(206, [
+                    'Content-Type' => $o['type'],
+                    'Content-Length' => (string)strlen($part),
+                    'Content-Range' => 'bytes ' . $m[1] . '-' . $last . '/' . $o['size'],
+                ], $part);
             }
             $headers = [
                 'Content-Type' => $o['type'],
@@ -296,6 +355,9 @@ final class FakeR2
             $numbers = [];
             foreach ($xml->Part as $part) {
                 $numbers[] = (int)$part->PartNumber;
+                if (trim((string)$part->ETag, '"') !== 'p' . (int)$part->PartNumber) {
+                    return $this->error(400, 'InvalidPart');
+                }
             }
             if ($numbers === [] || $numbers !== range(1, count($numbers))) {
                 return $this->error(400, 'InvalidPartOrder');
@@ -319,6 +381,9 @@ final class FakeR2
             if (end($parts)['size'] > $first) {
                 return $this->error(400, 'InvalidPart');
             }
+            if ($r->getHeaderLine('If-None-Match') === '*' && isset($this->objects[$key])) {
+                return $this->error(412, 'PreconditionFailed');
+            }
             $this->objects[$key] = [
                 'body' => implode('', array_column($parts, 'body')),
                 'type' => $upload['type'],
@@ -334,6 +399,54 @@ final class FakeR2
         }
 
         return $this->error(501, 'NotImplemented');
+    }
+
+    /**
+     * Expiry and (after checkSignatures()) the signature of a presigned
+     * request, recomputed from its signed headers: a changed or missing
+     * signed header fails as on R2. Content-Length is the body's real size,
+     * as it would be on the wire.
+     */
+    private function presignCheck(RequestInterface $r, array $query): ?Response
+    {
+        if (!isset($query['X-Amz-Signature'])) {
+            return null;
+        }
+        $start = \DateTimeImmutable::createFromFormat('Ymd\THis\Z', (string)($query['X-Amz-Date'] ?? ''), new \DateTimeZone('UTC'));
+        $lifetime = (int)($query['X-Amz-Expires'] ?? 0);
+        if (!$start || $lifetime < 1 || $lifetime > 604800) {
+            return $this->error(403, 'AuthorizationQueryParametersError');
+        }
+        if (time() > $start->getTimestamp() + $lifetime) {
+            return $this->error(403, 'ExpiredRequest');
+        }
+        if ($this->secret === null) {
+            return null;
+        }
+        $headers = [];
+        foreach (explode(';', (string)($query['X-Amz-SignedHeaders'] ?? '')) as $name) {
+            if ($name === 'host') {
+                continue;
+            }
+            if ($name === 'content-length') {
+                $headers[$name] = (string)$r->getBody()->getSize();
+                continue;
+            }
+            if (!$r->hasHeader($name)) {
+                return $this->error(403, 'SignatureDoesNotMatch');
+            }
+            $headers[$name] = $r->getHeaderLine($name);
+        }
+        $unsigned = array_filter($query, static fn ($k) => !str_starts_with((string)$k, 'X-Amz-'), ARRAY_FILTER_USE_KEY);
+        $expected = (new UploadSigner('auto'))->presign(
+            new Request($r->getMethod(), $r->getUri()->withQuery(Query::build($unsigned)), $headers),
+            new Credentials((string)$this->keyId, $this->secret),
+            $start->getTimestamp() + $lifetime,
+            ['start_time' => $start->getTimestamp()],
+        );
+        parse_str($expected->getUri()->getQuery(), $e);
+
+        return hash_equals((string)($e['X-Amz-Signature'] ?? ''), (string)$query['X-Amz-Signature']) ? null : $this->error(403, 'SignatureDoesNotMatch');
     }
 
     private function xml(string $body): Response

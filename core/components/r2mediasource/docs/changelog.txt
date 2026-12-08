@@ -1,6 +1,6 @@
 Changelog for R2MediaSource
 
-Unreleased (1.1.0)
+R2MediaSource 1.1.0-pl
 ====================================
 - Private buckets (bucket_access = private): the manager browses,
   previews and opens files through presigned links that expire
@@ -15,8 +15,18 @@ Unreleased (1.1.0)
   write; errors are R2Exception with a stable reason
 - Snippets r2Url and r2List (category "R2MediaSource"). Private sources
   only with their new snippet_access property on
+- Direct uploads in the PHP API: signedUploadUrl() (one presigned PUT) and
+  startUpload/signedPartUrl/completeUpload/abortUpload (multipart).
+  Content-Type, disposition and, if asked, If-None-Match and the size are
+  signed, so the uploader cannot change them. verify() runs the image check
+  and upload_maxsize after an upload (deleting files that fail) and
+  refreshes listings. readme.txt has the CORS and lifecycle rules
 - Uninstall also removes the snippets (and the category if nothing else is
   in it), after a reinstall or upgrade too
+- Tested: clean install, reinstall, upgrade from 1.0.0-pl and uninstall
+  through Package Management; the API and direct uploads live against a
+  public bucket. Private buckets are tested against the test double only
+  so far
 
 R2MediaSource 1.0.0-pl
 ====================================

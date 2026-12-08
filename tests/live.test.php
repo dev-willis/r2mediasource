@@ -7,7 +7,8 @@
  * With --write it also creates a folder named r2ms-live-<random> at the
  * source root, uploads, edits, renames, moves and deletes inside it, checks
  * the stored headers through the public URL (or, for a private bucket, a
- * presigned URL), and deletes the folder again. Nothing outside that folder
+ * presigned URL), tries the PHP API and direct uploads with presigned
+ * URLs, and deletes the folder again. Nothing outside that folder
  * is touched.
  *
  * Give the source its token in its access_key_id and secret_access_key
@@ -267,6 +268,65 @@ if ($write) {
     } catch (\R2MediaSource\Api\R2Exception $e) {
         $ok($e->reason === 'not_allowed', 'API refuses a .php file: ' . $e->reason);
     }
+
+    // Direct uploads with presigned URLs, sent the way a browser would.
+    $modx->setOption('upload_maxsize', max((int)$modx->getOption('upload_maxsize'), 64 * 1024 * 1024));
+    $client = new \GuzzleHttp\Client(['http_errors' => false, 'timeout' => 120]);
+    $put = static function (array $up, string $body, array $headers = null) use ($client): string {
+        $r = $client->request('PUT', $up['url'], ['headers' => $headers ?? $up['headers'], 'body' => $body]);
+        preg_match('#<Code>([^<]+)#', (string)$r->getBody(), $m);
+
+        return implode(' ', array_filter([(string)$r->getStatusCode(), $m[1] ?? '', $r->getHeaderLine('ETag')], 'strlen'));
+    };
+    $up = $api->signedUploadUrl("{$dir}/direct/page.html", 300, overwrite: false, size: strlen("<p>direct!"));
+    $ok($put($up, '<p>direct</p>', ['Content-Type' => 'text/plain'] + $up['headers']) === '403 SignatureDoesNotMatch', 'direct PUT: a changed Content-Type is refused by R2');
+    $ok(str_starts_with($put($up, '<p>direct'), '403'), 'direct PUT: a body of another size than signed is refused');
+    $ok(str_starts_with($put($up, '<p>direct!'), '200'), 'direct PUT with the signed headers and size');
+    $ok($put($up, '<p>direct!') === '412 PreconditionFailed', 'direct PUT with overwrite: false on an existing file: 412');
+    $info = $api->info("{$dir}/direct/page.html");
+    $h = $headers($api->signedUrl("{$dir}/direct/page.html", 120));
+    $ok($api->verify("{$dir}/direct/page.html") && str_starts_with($info->mimeType, 'text/html') && ($h['content-disposition'] ?? '') === 'attachment', 'stored with the signed type and disposition; verify() true: ' . json_encode([$info->mimeType, $h['content-disposition'] ?? null]));
+
+    $id = $api->startUpload("{$dir}/direct/big.txt");
+    $part = 5 * 1024 * 1024;
+    $bodies = [1 => str_repeat('1', $part), 2 => str_repeat('2', $part), 3 => 'last part'];
+    $parts = [];
+    foreach ($bodies as $n => $body) {
+        $res = $put($api->signedPartUrl("{$dir}/direct/big.txt", $id, $n, 300), $body);
+        $parts[] = ['partNumber' => $n, 'etag' => (string)substr($res, 4)];
+        $ok(str_starts_with($res, '200 "'), "presigned part {$n} uploaded: {$res}");
+    }
+    $api->completeUpload("{$dir}/direct/big.txt", $id, array_reverse($parts));
+    $ok($api->info("{$dir}/direct/big.txt")->size === 2 * $part + 9 && $api->verify("{$dir}/direct/big.txt"), '3-part direct upload completed: ' . (2 * $part + 9) . ' bytes');
+    $id = $api->startUpload("{$dir}/direct/raced.txt", overwrite: false);
+    $res = $put($api->signedPartUrl("{$dir}/direct/raced.txt", $id, 1, 300), 'mine');
+    $api->write("{$dir}/direct/raced.txt", 'theirs');
+    try {
+        $api->completeUpload("{$dir}/direct/raced.txt", $id, [['partNumber' => 1, 'etag' => (string)substr($res, 4)]], overwrite: false);
+        $ok(false, 'completeUpload(overwrite: false) over a file created meanwhile');
+    } catch (\R2MediaSource\Api\R2Exception $e) {
+        $ok($e->reason === 'exists' && $api->read("{$dir}/direct/raced.txt") === 'theirs', 'completeUpload(overwrite: false) over a file created meanwhile: exists, file kept');
+    }
+
+    try {
+        $api->signedUploadUrl("{$dir}/direct/shell.php");
+        $ok(false, 'direct upload of a .php file refused');
+    } catch (\R2MediaSource\Api\R2Exception $e) {
+        $ok($e->reason === 'not_allowed', 'direct upload of a .php file refused before signing: ' . $e->reason);
+    }
+    $up = $api->signedUploadUrl("{$dir}/direct/fake.jpg", 300);
+    $put($up, '<html><script>alert(1)</script></html>');
+    try {
+        $api->verify("{$dir}/direct/fake.jpg");
+        $ok(false, 'verify() of HTML uploaded as .jpg');
+    } catch (\R2MediaSource\Api\R2Exception $e) {
+        $ok($e->reason === 'content_mismatch' && !$api->exists("{$dir}/direct/fake.jpg"), 'verify() of HTML uploaded as .jpg: content_mismatch, deleted');
+    }
+    $late = $api->signedUploadUrl("{$dir}/direct/late.txt", 1);
+    sleep(3);
+    $ok($put($late, 'late') === '403 ExpiredRequest' && !$api->exists("{$dir}/direct/late.txt"), 'an expired upload URL is refused: 403 ExpiredRequest');
+    $api->deleteFolder("{$dir}/direct");
+    $ok(!$api->exists("{$dir}/direct/big.txt"), 'API: deleteFolder() of the direct uploads');
 
     $s = $fresh();
     $ok($s->renameObject("{$dir}/page.html", 'page.txt'), 'rename with new extension (CopyObject REPLACE): ' . json_encode($s->getErrors()));

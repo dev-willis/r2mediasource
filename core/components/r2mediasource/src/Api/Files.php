@@ -2,6 +2,7 @@
 
 namespace R2MediaSource\Api;
 
+use Aws\Exception\AwsException;
 use League\Flysystem\DirectoryAttributes;
 use League\Flysystem\FileAttributes;
 use League\Flysystem\FilesystemException;
@@ -35,6 +36,15 @@ use Throwable;
  */
 final class Files
 {
+    /** Default lifetime of upload URLs, in seconds. */
+    public const DEFAULT_UPLOAD_TTL = 900;
+
+    /** Highest multipart part number R2 accepts. */
+    public const MAX_PART_NUMBER = 10000;
+
+    /** R2's answers to a bad completion: the caller's mistake, not a failure. */
+    private const BAD_COMPLETION = ['InvalidPart', 'InvalidPartOrder', 'EntityTooSmall', 'NoSuchUpload', 'MalformedXML', 'InvalidArgument'];
+
     private readonly FilesystemOperator $filesystem;
     private readonly R2Adapter $adapter;
     private readonly SourceConfig $config;
@@ -107,9 +117,7 @@ final class Files
     public function signedUrl(string $path, int $ttl = 3600, ?string $download = null): string
     {
         $file = $this->filePath($path);
-        if ($ttl < 1 || $ttl > SourceConfig::MAX_SIGNED_URL_TTL) {
-            throw new R2Exception(R2Exception::INVALID_ARGUMENT, 'The link lifetime must be 1 to 604800 seconds.');
-        }
+        self::checkTtl($ttl);
         // Signed at the start of a window and valid $ttl past its end, so
         // every URL handed out lasts at least $ttl; R2 allows 7 days at most.
         $window = SigningWindow::for(time(), $ttl);
@@ -404,6 +412,182 @@ final class Files
         }
     }
 
+    /*
+     * Direct uploads: a client (usually a browser) sends the file straight to
+     * R2 with presigned URLs. The caller decides who may upload; the path
+     * rules of write() apply, and Content-Type and disposition are fixed by
+     * the API. The content check and the listing cache are bypassed until
+     * verify() runs: call it after every direct upload.
+     */
+
+    /**
+     * A presigned PUT for one file, valid $ttl seconds. The client must send
+     * the returned headers unchanged, or R2 refuses the upload (403). Signed
+     * locally: no request.
+     *
+     * @param bool $overwrite false: R2 refuses the upload (412) if the file
+     *        exists when it arrives
+     * @param int|null $size if given, R2 accepts exactly this many bytes;
+     *        checked against upload_maxsize
+     *
+     * @return array{url: string, method: string, headers: array<string, string>}
+     *
+     * @throws R2Exception invalid_path, not_allowed, invalid_argument, too_large, request_failed
+     */
+    public function signedUploadUrl(string $path, int $ttl = self::DEFAULT_UPLOAD_TTL, bool $overwrite = true, ?int $size = null): array
+    {
+        $file = $this->writablePath($path);
+        self::checkTtl($ttl);
+        if ($size !== null) {
+            if ($size < 0) {
+                throw new R2Exception(R2Exception::INVALID_ARGUMENT, 'The size cannot be negative.');
+            }
+            if ($size > $this->maxUploadBytes()) {
+                throw new R2Exception(R2Exception::TOO_LARGE, 'The file is larger than upload_maxsize allows.');
+            }
+            if ($size > R2Adapter::MAX_SINGLE_PART_BYTES) {
+                throw new R2Exception(R2Exception::TOO_LARGE, 'Files over 5 GiB need a multipart upload.');
+            }
+        }
+        try {
+            $signed = $this->adapter->presignedPutUrl($file, $ttl, !$overwrite, $size);
+        } catch (Throwable $e) {
+            throw $this->failed('sign an upload of', $file, $e);
+        }
+
+        return ['url' => $signed['url'], 'method' => 'PUT', 'headers' => $signed['headers']];
+    }
+
+    /**
+     * Starts a multipart upload (one request) and returns its upload ID.
+     * Content-Type and disposition are set here, from the name.
+     *
+     * Every part but the last must be the same size, at least 5 MiB (R2's
+     * rule; completeUpload() fails otherwise), and there are at most 10,000.
+     *
+     * @param bool $overwrite false: refused now if the file exists; pass the
+     *        same to completeUpload(), which makes the check that counts
+     *
+     * @throws R2Exception invalid_path, not_allowed, exists, request_failed
+     */
+    public function startUpload(string $path, bool $overwrite = true): string
+    {
+        $file = $this->writablePath($path);
+        $this->checkOverwrite($file, $overwrite);
+        try {
+            return $this->adapter->startMultipart($file);
+        } catch (Throwable $e) {
+            throw $this->failed('start an upload of', $file, $e);
+        }
+    }
+
+    /**
+     * A presigned PUT for one part of a multipart upload. The response's ETag
+     * header is needed for completeUpload() (browsers: expose it with CORS).
+     * Signed locally: no request.
+     *
+     * @return array{url: string, method: string, headers: array<string, string>}
+     *
+     * @throws R2Exception invalid_path, not_allowed, invalid_argument, request_failed
+     */
+    public function signedPartUrl(string $path, string $uploadId, int $part, int $ttl = self::DEFAULT_UPLOAD_TTL): array
+    {
+        $file = $this->writablePath($path);
+        self::checkUploadId($uploadId);
+        if ($part < 1 || $part > self::MAX_PART_NUMBER) {
+            throw new R2Exception(R2Exception::INVALID_ARGUMENT, 'Part numbers are 1 to 10000.');
+        }
+        self::checkTtl($ttl);
+        try {
+            return ['url' => $this->adapter->presignedPartUrl($file, $uploadId, $part, $ttl), 'method' => 'PUT', 'headers' => []];
+        } catch (Throwable $e) {
+            throw $this->failed('sign an upload of', $file, $e);
+        }
+    }
+
+    /**
+     * Completes a multipart upload (one request) and empties the listing
+     * cache. With $overwrite false, R2 refuses it if the file exists by now;
+     * the upload is then aborted. Call verify() afterwards.
+     *
+     * @param list<array{partNumber: int, etag: string}> $parts every part, any order
+     *
+     * @throws R2Exception invalid_path, not_allowed, invalid_argument, exists, request_failed
+     */
+    public function completeUpload(string $path, string $uploadId, array $parts, bool $overwrite = true): void
+    {
+        $file = $this->writablePath($path);
+        self::checkUploadId($uploadId);
+        $sorted = self::checkParts($parts);
+        try {
+            $this->adapter->completeMultipart($file, $uploadId, $sorted, !$overwrite);
+        } catch (Throwable $e) {
+            $code = self::awsCode($e);
+            if ($code === 'PreconditionFailed') {
+                $this->abortQuietly($file, $uploadId);
+                throw new R2Exception(R2Exception::EXISTS, '"' . $file . '" already exists.', $e);
+            }
+            if (in_array($code, self::BAD_COMPLETION, true)) {
+                $this->modx->log(modX::LOG_LEVEL_ERROR, '[r2mediasource] API: could not complete the upload of "' . $file . '" in media source "'
+                    . $this->name() . '" (' . $this->id() . '): R2 answered ' . $code . '.');
+                throw new R2Exception(R2Exception::INVALID_ARGUMENT, 'R2 refused the parts (' . $code . ').', $e);
+            }
+            throw $this->failed('complete the upload of', $file, $e);
+        }
+    }
+
+    /**
+     * Aborts a multipart upload and frees its parts (one request). An upload
+     * that is already gone is not an error.
+     *
+     * @throws R2Exception invalid_path, not_allowed, invalid_argument, request_failed
+     */
+    public function abortUpload(string $path, string $uploadId): void
+    {
+        $file = $this->writablePath($path);
+        self::checkUploadId($uploadId);
+        try {
+            $this->adapter->abortMultipart($file, $uploadId);
+        } catch (Throwable $e) {
+            throw $this->failed('abort the upload of', $file, $e);
+        }
+    }
+
+    /**
+     * Checks a file uploaded directly and empties the listing cache. Images
+     * get the content check on their first bytes (one ranged GET), other
+     * files a HEAD. A file that fails, or is larger than upload_maxsize, is
+     * deleted.
+     *
+     * @return bool false if there is no such file (yet)
+     *
+     * @throws R2Exception invalid_path, not_allowed, content_mismatch, too_large, request_failed
+     */
+    public function verify(string $path): bool
+    {
+        $file = $this->writablePath($path);
+        $ext = self::extension($file);
+        $bytes = ContentCheck::applies($ext) ? ContentCheck::HEAD_BYTES : 0;
+        try {
+            $found = $this->adapter->inspectUpload($file, $bytes);
+        } catch (Throwable $e) {
+            throw $this->failed('verify', $file, $e);
+        }
+        if ($found === false) {
+            return false;
+        }
+        if ($found['size'] > $this->maxUploadBytes()) {
+            $this->reject($file, 'larger than upload_maxsize');
+            throw new R2Exception(R2Exception::TOO_LARGE, '"' . basename($file) . '" is larger than upload_maxsize allows; it was deleted.');
+        }
+        if ($bytes > 0 && !ContentCheck::matches($ext, $found['head'])) {
+            $this->reject($file, 'not a valid .' . $ext . ' file');
+            throw new R2Exception(R2Exception::CONTENT_MISMATCH, '"' . basename($file) . '" is not a valid .' . $ext . ' file; it was deleted.');
+        }
+
+        return true;
+    }
+
     /**
      * The media source itself.
      *
@@ -523,6 +707,81 @@ final class Files
             . $this->name() . '" (' . $this->id() . '): ' . ErrorDescriber::describe($e));
 
         return new R2Exception(R2Exception::REQUEST_FAILED, 'Could not ' . $action . ' "' . $path . '".', $e);
+    }
+
+    private function maxUploadBytes(): int
+    {
+        $limit = (int)$this->modx->getOption('upload_maxsize', null, 1048576);
+
+        return $limit > 0 ? min($limit, R2Adapter::MAX_OBJECT_BYTES) : R2Adapter::MAX_OBJECT_BYTES;
+    }
+
+    private function reject(string $file, string $why): void
+    {
+        $this->modx->log(modX::LOG_LEVEL_ERROR, '[r2mediasource] API: deleted "' . $file . '" from media source "' . $this->name()
+            . '" (' . $this->id() . '), uploaded directly: ' . $why . '.');
+        try {
+            $this->filesystem->delete($file);
+        } catch (FilesystemException $e) {
+            throw $this->failed('delete', $file, $e);
+        }
+    }
+
+    private function abortQuietly(string $file, string $uploadId): void
+    {
+        try {
+            $this->adapter->abortMultipart($file, $uploadId);
+        } catch (Throwable) {
+            // R2 aborts incomplete uploads after 7 days by default.
+        }
+    }
+
+    private static function checkTtl(int $ttl): void
+    {
+        if ($ttl < 1 || $ttl > SourceConfig::MAX_SIGNED_URL_TTL) {
+            throw new R2Exception(R2Exception::INVALID_ARGUMENT, 'The link lifetime must be 1 to 604800 seconds.');
+        }
+    }
+
+    private static function checkUploadId(string $uploadId): void
+    {
+        if (!preg_match('/^[\x21-\x7E]{1,1024}$/', $uploadId)) {
+            throw new R2Exception(R2Exception::INVALID_ARGUMENT, 'Not a valid upload ID.');
+        }
+    }
+
+    /**
+     * @return list<array{partNumber: int, etag: string}> sorted by part number
+     */
+    private static function checkParts(array $parts): array
+    {
+        if ($parts === [] || count($parts) > self::MAX_PART_NUMBER || !array_is_list($parts)) {
+            throw new R2Exception(R2Exception::INVALID_ARGUMENT, 'Give a list of 1 to 10000 parts.');
+        }
+        $out = [];
+        foreach ($parts as $part) {
+            $n = is_array($part) ? ($part['partNumber'] ?? null) : null;
+            $etag = is_array($part) ? ($part['etag'] ?? null) : null;
+            if (!is_int($n) || $n < 1 || $n > self::MAX_PART_NUMBER || isset($out[$n])
+                || !is_string($etag) || !preg_match('/^[\x20-\x7E]{1,256}$/', $etag)) {
+                throw new R2Exception(R2Exception::INVALID_ARGUMENT, 'Each part needs a unique partNumber (1 to 10000) and its etag.');
+            }
+            $out[$n] = ['partNumber' => $n, 'etag' => $etag];
+        }
+        ksort($out);
+
+        return array_values($out);
+    }
+
+    private static function awsCode(Throwable $e): ?string
+    {
+        for ($t = $e; $t !== null; $t = $t->getPrevious()) {
+            if ($t instanceof AwsException) {
+                return $t->getAwsErrorCode() ?? ($t->getStatusCode() === 412 ? 'PreconditionFailed' : null);
+            }
+        }
+
+        return null;
     }
 
     private static function causedBy(Throwable $e, string $class): bool

@@ -127,6 +127,42 @@ PHP API
   safety rules as the manager (but no user permission checks). See the
   README on GitHub for the reference.
 
+Direct uploads
+  With the PHP API, your code can let a browser upload straight to R2
+  (signedUploadUrl(), or startUpload()/signedPartUrl()/completeUpload() for
+  big files). Your code decides who may upload. Call verify() after each
+  upload: it runs the image check, enforces upload_maxsize and refreshes
+  listings.
+
+  Browsers need a CORS rule on the bucket (Cloudflare dashboard: R2 > the
+  bucket > Settings > CORS Policy):
+    [
+      {
+        "AllowedOrigins": ["https://www.example.com"],
+        "AllowedMethods": ["PUT"],
+        "AllowedHeaders": ["Content-Type", "Content-Disposition", "If-None-Match"],
+        "ExposeHeaders": ["ETag"],
+        "MaxAgeSeconds": 3600
+      }
+    ]
+  - AllowedHeaders: the headers signedUploadUrl() tells the browser to send.
+    If-None-Match is needed only with overwrite false.
+  - ExposeHeaders ETag: multipart only; the script must read each part's
+    ETag to complete the upload.
+  - Add GET only if your pages also fetch() files from the bucket.
+  - The JSON above is the dashboard's format. Wrangler
+    (npx wrangler r2 bucket cors set <bucket> --file cors.json) uses a
+    different one: see https://developers.cloudflare.com/r2/buckets/cors/
+  - A new rule can take up to 30 seconds to apply. An expired upload URL
+    fails without CORS headers, so browser script sees a network error
+    rather than a 403.
+
+  Incomplete multipart uploads keep their parts until completed or aborted.
+  R2's default lifecycle rule aborts them 7 days after they start. To free
+  space sooner, add a rule (bucket > Settings > Object lifecycle rules) that
+  aborts incomplete multipart uploads after 1 day, limited to your upload
+  prefix if you like.
+
 Folders
   R2 has no real folders. A folder is an empty "name/" marker object plus
   everything whose key starts with "name/". Renaming, moving or deleting a

@@ -76,7 +76,7 @@ $fake = (new FakeR2("{$account}.r2.cloudflarestorage.com", 'test-bucket', 1000))
 
 $modx->setOption(CredentialResolver::SETTING_ACCESS_KEY_ID, 'FAKEKEYID');
 $modx->setOption(CredentialResolver::SETTING_SECRET_ACCESS_KEY, $secret);
-$modx->setOption('upload_files', 'txt,pdf,jpg,png,html,svg,zip,bin');
+$modx->setOption('upload_files', 'txt,pdf,jpg,png,html,svg,zip,bin,mp4');
 R2MediaSource::setDefaultHttpHandler($fake);   // R2::source() loads sources by id
 
 $created = [];
@@ -241,11 +241,130 @@ R2::source($modx, $publicId)->list('cache');
 $ok($fake->count('LIST') === 0, 'and repeated listings come from the cache');
 $setSource($publicId, ['listing_cache_ttl' => 0]);
 
+// --- Direct uploads -----------------------------------------------------------------
+$fake->checkSignatures('FAKEKEYID', $secret);
+$modx->setOption('upload_maxsize', 16 * 1024 * 1024);
+$get = $files->signedUrl('docs/a&b.txt', 60);
+$ok($fake->send('GET', $get)->getStatusCode() === 200 && FakeR2::code($fake->send('GET', str_replace('X-Amz-Expires=', 'X-Amz-Expires=1', $get))) === 'SignatureDoesNotMatch', 'the fake checks presigned signatures (sanity)');
+
+$setSource($publicId, ['listing_cache_ttl' => 120]);
+$files = R2::source($modx, $publicId);
+$files->list('direct');                                    // cached, before any upload
+$fake->reset();
+$up = $files->signedUploadUrl('direct/page.html');
+parse_str((string)parse_url($up['url'], PHP_URL_QUERY), $q);
+$ok($up['method'] === 'PUT' && $up['headers'] === ['Content-Type' => 'text/html', 'Content-Disposition' => 'attachment'] && $fake->requests === [], 'signedUploadUrl(): the headers to send; no request');
+$ok(str_starts_with($up['url'], "https://{$account}.r2.cloudflarestorage.com/test-bucket/site/direct/page.html?") && ($q['X-Amz-SignedHeaders'] ?? '') === 'content-disposition;content-type;host' && ($q['X-Amz-Expires'] ?? '') === '900', 'Content-Type and disposition signed; 15 minutes by default');
+$r = $fake->send('PUT', $up['url'], ['Content-Type' => 'text/plain'] + $up['headers'], '<p>x');
+$ok($r->getStatusCode() === 403 && FakeR2::code($r) === 'SignatureDoesNotMatch', 'a changed Content-Type is refused');
+$r = $fake->send('PUT', $up['url'], ['Content-Type' => 'text/html'], '<p>x');
+$ok($r->getStatusCode() === 403, 'leaving out the disposition is refused');
+$r = $fake->send('PUT', $up['url'], $up['headers'], '<p>x');
+$o = $fake->object('site/direct/page.html');
+$ok($r->getStatusCode() === 200 && ($o['type'] ?? '') === 'text/html' && ($o['disposition'] ?? '') === 'attachment', 'uploaded with the signed headers, stored with them');
+$ok(R2::source($modx, $publicId)->list('direct') === [], 'a single PUT bypasses the listing cache (documented)');
+$ok($files->verify('direct/page.html') === true && count(R2::source($modx, $publicId)->list('direct')) === 1, 'verify() empties it');
+
+$up = $files->signedUploadUrl('direct/page.html', overwrite: false);
+$ok(($up['headers']['If-None-Match'] ?? '') === '*', 'overwrite: false signs If-None-Match');
+$ok($fake->send('PUT', $up['url'], array_diff_key($up['headers'], ['If-None-Match' => 1]), '<p>y')->getStatusCode() === 403, 'leaving out If-None-Match is refused');
+$r = $fake->send('PUT', $up['url'], $up['headers'], '<p>y');
+$ok($r->getStatusCode() === 412 && $fake->object('site/direct/page.html')['body'] === '<p>x', 'an existing file is not overwritten (412)');
+$up = $files->signedUploadUrl('direct/s.txt', size: 5);
+$ok($fake->send('PUT', $up['url'], $up['headers'], 'hello!')->getStatusCode() === 403 && $fake->send('PUT', $up['url'], $up['headers'], 'hello')->getStatusCode() === 200, '$size: R2 takes exactly that many bytes');
+$ok($reason(static fn () => $files->signedUploadUrl('direct/b.bin', size: 17 * 1024 * 1024)) === R2Exception::TOO_LARGE
+    && $reason(static fn () => $files->signedUploadUrl('direct/b.bin', size: -1)) === R2Exception::INVALID_ARGUMENT
+    && $reason(static fn () => $files->signedUploadUrl('direct/b.bin', 0)) === R2Exception::INVALID_ARGUMENT
+    && $reason(static fn () => $files->signedUploadUrl('direct/b.bin', 604801)) === R2Exception::INVALID_ARGUMENT, 'size over upload_maxsize, negative size, lifetimes outside 1 s..7 days refused');
+$got = $gotStart = [];
+foreach ($refused as $path => $expect) {
+    $got[$path] = $reason(static fn () => $files->signedUploadUrl($path));
+    $gotStart[$path] = $reason(static fn () => $files->startUpload($path));
+}
+$ok($got === $refused && $gotStart === $refused, 'signedUploadUrl() and startUpload() refuse what write() refuses: ' . json_encode($got));
+$late = $files->signedUploadUrl('direct/late.txt', 1);
+sleep(2);
+$r = $fake->send('PUT', $late['url'], $late['headers'], 'late');
+$ok($r->getStatusCode() === 403 && FakeR2::code($r) === 'ExpiredRequest' && $fake->object('site/direct/late.txt') === null, 'an expired upload URL is refused');
+
+// Multipart
+$fake->reset();
+$id = $files->startUpload('direct/video.mp4');
+$p5 = 5 * 1024 * 1024;
+$bodies = [1 => str_repeat('a', $p5), 2 => str_repeat('b', $p5), 3 => 'end'];
+$parts = [];
+foreach ([3, 1, 2] as $n) {
+    $u = $files->signedPartUrl('direct/video.mp4', $id, $n);
+    $r = $fake->send('PUT', $u['url'], $u['headers'], $bodies[$n]);
+    $parts[] = ['partNumber' => $n, 'etag' => $r->getHeaderLine('ETag')];
+}
+$ok($fake->count('MPU-INIT') === 1 && $fake->count('PART') === 3 && $u['headers'] === [] && $u['method'] === 'PUT', 'startUpload(): one request; parts go straight to R2');
+$files->completeUpload('direct/video.mp4', $id, $parts);
+$o = $fake->object('site/direct/video.mp4');
+$ok(($o['size'] ?? 0) === 2 * $p5 + 3 && ($o['type'] ?? '') === 'video/mp4' && $fake->openUploads() === 0, '3-part upload completed (parts given in any order), type from the name');
+$ok(in_array('direct/video.mp4', array_map(static fn ($e) => $e->path, R2::source($modx, $publicId)->list('direct')), true), 'completeUpload() empties the listing cache');
+$ok($reason(static fn () => $files->startUpload('direct/video.mp4', overwrite: false)) === R2Exception::EXISTS, 'startUpload(overwrite: false) on an existing file: exists');
+
+$id = $files->startUpload('direct/race.bin', overwrite: false);
+$u = $files->signedPartUrl('direct/race.bin', $id, 1);
+$r = $fake->send('PUT', $u['url'], [], 'tiny');
+$fake->put('site/direct/race.bin', 'someone else');
+$ok($reason(static fn () => $files->completeUpload('direct/race.bin', $id, [['partNumber' => 1, 'etag' => $r->getHeaderLine('ETag')]], overwrite: false)) === R2Exception::EXISTS
+    && $fake->object('site/direct/race.bin')['body'] === 'someone else' && $fake->openUploads() === 0, 'completeUpload(overwrite: false): a file created meanwhile is kept, the upload aborted');
+
+$id = $files->startUpload('direct/bad.bin');
+$u = $files->signedPartUrl('direct/bad.bin', $id, 1);
+$fake->send('PUT', $u['url'], [], 'x');
+$fake->reset();
+$bad = [
+    'empty list' => [],
+    'duplicate' => [['partNumber' => 1, 'etag' => '"p1"'], ['partNumber' => 1, 'etag' => '"p1"']],
+    'part 0' => [['partNumber' => 0, 'etag' => '"p1"']],
+    'no etag' => [['partNumber' => 1]],
+    'string number' => [['partNumber' => '1', 'etag' => '"p1"']],
+];
+$gotBad = array_map(static fn ($p) => $reason(static fn () => $files->completeUpload('direct/bad.bin', $id, $p)), $bad);
+$ok(array_unique(array_values($gotBad)) === [R2Exception::INVALID_ARGUMENT] && $fake->requests === [], 'malformed part lists refused before any request');
+$ok($reason(static fn () => $files->completeUpload('direct/bad.bin', $id, [['partNumber' => 1, 'etag' => '"wrong"']])) === R2Exception::INVALID_ARGUMENT
+    && str_contains($newLog(), 'R2 answered InvalidPart'), 'R2 refusing the parts: invalid_argument, logged');
+$ok($reason(static fn () => $files->signedPartUrl('direct/bad.bin', $id, 0)) === R2Exception::INVALID_ARGUMENT
+    && $reason(static fn () => $files->signedPartUrl('direct/bad.bin', $id, 10001)) === R2Exception::INVALID_ARGUMENT
+    && $reason(static fn () => $files->signedPartUrl('direct/bad.bin', 'a b', 1)) === R2Exception::INVALID_ARGUMENT
+    && $reason(static fn () => $files->signedPartUrl('direct/bad.php', $id, 1)) === R2Exception::NOT_ALLOWED, 'part numbers 1..10000, upload IDs and paths checked');
+$u = $files->signedPartUrl('direct/other.bin', $id, 1);
+$ok($fake->send('PUT', $u['url'], [], 'x')->getStatusCode() === 404, 'an upload ID only works for its own file (R2: NoSuchUpload)');
+$files->abortUpload('direct/bad.bin', $id);
+$files->abortUpload('direct/bad.bin', $id);
+$ok($fake->openUploads() === 0, 'abortUpload(), twice: not an error');
+
+// verify()
+$up = $files->signedUploadUrl('direct/fake.jpg');
+$fake->send('PUT', $up['url'], $up['headers'], '<html><script>alert(1)</script></html>');
+$fake->reset();
+$ok($reason(static fn () => $files->verify('direct/fake.jpg')) === R2Exception::CONTENT_MISMATCH && $fake->object('site/direct/fake.jpg') === null, 'verify(): HTML under .jpg is deleted, content_mismatch');
+$ok($fake->count('GET') === 1 && $fake->requests[0]->getHeaderLine('Range') === 'bytes=0-63' && str_contains($newLog(), 'deleted "direct/fake.jpg"'), 'one ranged GET of 64 bytes; the deletion is logged');
+$up = $files->signedUploadUrl('direct/ok.png');
+$fake->send('PUT', $up['url'], $up['headers'], "\x89PNG\r\n\x1A\n" . str_repeat("\0", 100));
+$fake->reset();
+$ok($files->verify('direct/ok.png') === true && $fake->object('site/direct/ok.png') !== null, 'a real PNG passes');
+$fake->reset();
+$ok($files->verify('direct/s.txt') === true && $fake->count('HEAD') === 1 && count($fake->requests) === 1, 'other types: one HEAD');
+$ok($files->verify('direct/none.jpg') === false && $files->verify('direct/none.txt') === false, 'no file (yet): false');
+$fake->put('site/direct/empty.jpg', '', 'image/jpeg');
+$ok($reason(static fn () => $files->verify('direct/empty.jpg')) === R2Exception::CONTENT_MISMATCH && $fake->object('site/direct/empty.jpg') === null, 'an empty .jpg fails too');
+$fake->put('site/direct/huge.zip', '', 'application/zip', 20 * 1024 * 1024);
+$ok($reason(static fn () => $files->verify('direct/huge.zip')) === R2Exception::TOO_LARGE && $fake->object('site/direct/huge.zip') === null, 'over upload_maxsize: deleted, too_large');
+$ok($reason(static fn () => $files->verify('direct/x.php')) === R2Exception::NOT_ALLOWED, 'verify() checks the path rules too');
+$setSource($publicId, ['listing_cache_ttl' => 0]);
+$files = R2::source($modx, $publicId);
+
 // --- Private source -----------------------------------------------------------------
 $private = R2::source($modx, $privateId);
 $ok($private->isPrivate() && !$private->allowsSnippets(), 'private source: snippets not allowed by default');
 $ok($reason(static fn () => $private->url('secret.pdf')) === R2Exception::NOT_PUBLIC, 'url() on a private source: not_public');
 $ok(str_contains($private->signedUrl('secret.pdf', 300), '/test-bucket/vault/secret.pdf?') && $private->read('secret.pdf') === '%PDF private', 'signedUrl() and reads work: the API is for code that means it');
+$pu = $private->signedUploadUrl('in/new.pdf');
+$ok($fake->send('PUT', $pu['url'], $pu['headers'], '%PDF new')->getStatusCode() === 200 && $private->verify('in/new.pdf'), 'direct uploads work on private sources');
 $ok($modx->getObject(modMediaSource::class, $privateId)->getObjectUrl('secret.pdf') === false, 'the media source itself still gives no URL on the front end');
 
 // --- Snippets -----------------------------------------------------------------------

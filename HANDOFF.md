@@ -13,13 +13,14 @@
 | 6 | Build, docs, tests polish, release 1.0.0-pl | committed `f559d8c`, tagged `v1.0.0-pl`, GitHub release |
 | 7 | Private buckets (manager-only, presigned URLs) | committed `138112e`; private live test not yet run |
 | 8 | PHP API and snippets | committed ("Milestone 8"), tested on the fake, package and public source 81 |
+| 9 | Direct uploads (presigned PUT and multipart) in the API | committed ("Milestone 9"), released in `v1.1.0-pl`; design `design/M9.md` |
 
 ## Environment
 
 - **The DDEV database is intact.** If it looks empty, run `ddev describe`
   and start DDEV before assuming data loss (DDEV being stopped was the cause
   once before).
-- **Last full results (2026-12-07):** 46/46/82/140/63 checks
+- **Last full results (2026-12-08):** 46/46/82/140/97 checks
   (config/manager/browse/write/api), all passing; package test passing in
   both scenarios (1.1.0-pl); `live.test.php 81 r2ms-test
   --write` passing, including a 12 MiB multipart upload and a resized
@@ -37,12 +38,33 @@
    public_url, its own token). Then run `live.test.php <id> --write`. M7
    and M8 were committed and pushed before this test at David's request
    (2026-12-07); fix anything it finds in a follow-up commit.
-2. **Release 1.1.0-pl** after that, like 1.0.0-pl (tag, GitHub release
-   with `_packages/r2mediasource-1.1.0-pl.transport.zip`), when David says.
-3. **MODX extras repository:** David submits the 1.0.0-pl zip.
-4. **Moves between two real buckets** (T-044): the second bucket can serve
+2. **1.1.0-pl is released** (2026-12-08, GitHub release `v1.1.0-pl`)
+   before the private live run, at David's request. If that run finds
+   anything, fix it in a 1.1.1-pl.
+3. **Temporary manager user `tempuser`** (id 3), created for David to set
+   up the private source: delete it when he says he's done.
+4. **MODX extras repository:** David submits the 1.0.0-pl zip (and 1.1.0-pl).
+5. **Moves between two real buckets** (T-044): the second bucket can serve
    here too.
-5. **Copies over 5 GiB** are tested against the fake only.
+6. **Copies over 5 GiB** are tested against the fake only.
+
+## Milestone 9 (2026-12-08)
+
+- `Files::signedUploadUrl()`, `startUpload()`, `signedPartUrl()`,
+  `completeUpload()`, `abortUpload()`, `verify()`; adapter methods
+  `presignedPutUrl()`, `startMultipart()`, `presignedPartUrl()`,
+  `completeMultipart()`, `abortMultipart()`, `inspectUpload()`.
+- **The SDK's presigner does not sign Content-Type, Content-Length or
+  If-None-Match** (deny list + header blacklist; found with a live probe).
+  `Client/UploadSigner` signs every header on the request it's given, and
+  `presignedPutUrl()` builds that request with only our headers.
+- FakeR2 now checks presigned requests: expiry always, the signature after
+  `checkSignatures()` (recomputed with UploadSigner from the signed
+  headers), plus `If-None-Match` (412), part ETags on completion and ranged
+  GETs. `FakeR2::send()` plays the browser.
+- `verify()` logs deletions at error level (the dev site logs only errors).
+- `live.test.php` sends direct uploads with Guzzle; parts are 5 MiB (R2's
+  minimum), so the run uploads about 10 MB more.
 
 ## Milestone 8 (2026-12-07)
 

@@ -52,6 +52,13 @@ before changing behaviour.
   applies the manager's write rules. `signedUrl(download:)` only ever sets
   `attachment`. Snippet logic lives in `src/Snippets/`; the snippet bodies
   are one-line calls. Snippets on private sources need `snippet_access`.
+- Direct uploads (M9, `design/M9.md`, approved 2026-12-08): presigned PUTs
+  sign Content-Type, disposition, `If-None-Match` and the size with our own
+  `Client/UploadSigner` (the SDK's presigner drops those headers; checked
+  live). `overwrite: false` is enforced by R2 (`If-None-Match: *`, on
+  completion for multipart). `verify()` deletes files that fail the image
+  check or exceed `upload_maxsize`. ETags come from the client (CORS
+  `ExposeHeaders: ETag`), not ListParts.
 
 ## Working rules
 

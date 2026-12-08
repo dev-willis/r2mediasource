@@ -4,12 +4,14 @@ namespace R2MediaSource\Flysystem;
 
 use Aws\CommandInterface;
 use Aws\CommandPool;
+use Aws\Exception\AwsException;
 use Aws\Exception\MultipartUploadException;
 use Aws\Result;
 use Aws\S3\MultipartCopy;
 use Aws\S3\MultipartUploader;
 use Aws\S3\S3ClientInterface;
 use Closure;
+use GuzzleHttp\Psr7\Request;
 use InvalidArgumentException;
 use League\Flysystem\Config;
 use League\Flysystem\DirectoryAttributes;
@@ -29,6 +31,7 @@ use League\Flysystem\UnableToWriteFile;
 use League\Flysystem\Visibility;
 use League\MimeTypeDetection\ExtensionMimeTypeDetector;
 use League\MimeTypeDetection\MimeTypeDetector;
+use R2MediaSource\Client\UploadSigner;
 use R2MediaSource\Support\ErrorDescriber;
 use R2MediaSource\Support\ListingCache;
 use R2MediaSource\Support\PathGuard;
@@ -903,6 +906,144 @@ final class R2Adapter implements FilesystemAdapter
         $command = $this->client()->getCommand('GetObject', ['Bucket' => $this->bucket, 'Key' => $this->fileKey($path)] + $allowed);
 
         return (string)$this->client()->createPresignedRequest($command, $start + $ttl, ['start_time' => $start])->getUri();
+    }
+
+    /**
+     * A presigned PutObject for a direct upload, valid $ttl seconds from now.
+     * Content-Type and disposition come from the name, as for every write;
+     * with $ifNoneMatch R2 refuses the upload if the key exists, and with
+     * $size it accepts exactly that many bytes. All of these are signed
+     * (UploadSigner), so the uploader must send them unchanged. Local: no
+     * request.
+     *
+     * @return array{url: string, headers: array<string, string>} the headers
+     *         the uploader must send (Content-Length is set by HTTP clients)
+     */
+    public function presignedPutUrl(string $path, int $ttl, bool $ifNoneMatch, ?int $size): array
+    {
+        $key = $this->fileKey($path, true);
+        $headers = [];
+        foreach ($this->headersFor($key) as $param => $value) {
+            $headers[$param === 'ContentType' ? 'Content-Type' : 'Content-Disposition'] = $value;
+        }
+        if ($ifNoneMatch) {
+            $headers['If-None-Match'] = '*';
+        }
+        $signed = $headers + ($size !== null ? ['Content-Length' => (string)$size] : []);
+        $client = $this->client();
+        // The SDK builds the URL (endpoint, bucket, key encoding); the request
+        // to sign carries only our headers.
+        $command = $client->getCommand('PutObject', ['Bucket' => $this->bucket, 'Key' => $key]);
+        $command->getHandlerList()->remove('signer');
+        $command->getHandlerList()->remove('s3.checksum');
+        $uri = \Aws\serialize($command)->getUri();
+        $request = (new UploadSigner($client->getRegion()))->presign(
+            new Request('PUT', $uri, $signed),
+            $client->getCredentials()->wait(),
+            time() + $ttl,
+        );
+
+        return ['url' => (string)$request->getUri(), 'headers' => $headers];
+    }
+
+    /**
+     * Starts a multipart upload with the headers for the name, set here so
+     * the uploader of the parts cannot change them. One request.
+     */
+    public function startMultipart(string $path): string
+    {
+        $key = $this->fileKey($path, true);
+        $result = $this->client()->createMultipartUpload(['Bucket' => $this->bucket, 'Key' => $key] + $this->headersFor($key));
+
+        return (string)$result['UploadId'];
+    }
+
+    /**
+     * A presigned UploadPart, valid $ttl seconds from now. Local: no request.
+     */
+    public function presignedPartUrl(string $path, string $uploadId, int $part, int $ttl): string
+    {
+        $client = $this->client();
+        $command = $client->getCommand('UploadPart', [
+            'Bucket' => $this->bucket,
+            'Key' => $this->fileKey($path, true),
+            'UploadId' => $uploadId,
+            'PartNumber' => $part,
+        ]);
+
+        return (string)$client->createPresignedRequest($command, time() + $ttl)->getUri();
+    }
+
+    /**
+     * Completes a multipart upload; with $ifNoneMatch R2 refuses it (412) if
+     * the key exists by then. Empties the listing cache either way.
+     *
+     * @param list<array{partNumber: int, etag: string}> $parts sorted
+     */
+    public function completeMultipart(string $path, string $uploadId, array $parts, bool $ifNoneMatch): void
+    {
+        $args = [
+            'Bucket' => $this->bucket,
+            'Key' => $this->fileKey($path, true),
+            'UploadId' => $uploadId,
+            'MultipartUpload' => ['Parts' => array_map(static fn (array $p) => ['PartNumber' => $p['partNumber'], 'ETag' => $p['etag']], $parts)],
+        ];
+        if ($ifNoneMatch) {
+            $args['IfNoneMatch'] = '*';
+        }
+        try {
+            $this->client()->completeMultipartUpload($args);
+        } finally {
+            $this->forget();
+        }
+    }
+
+    /**
+     * Aborts a multipart upload; one that is already gone is not an error.
+     */
+    public function abortMultipart(string $path, string $uploadId): void
+    {
+        try {
+            $this->client()->abortMultipartUpload(['Bucket' => $this->bucket, 'Key' => $this->fileKey($path, true), 'UploadId' => $uploadId]);
+        } catch (AwsException $e) {
+            if ($e->getAwsErrorCode() !== 'NoSuchUpload' && $e->getStatusCode() !== 404) {
+                throw $e;
+            }
+        }
+    }
+
+    /**
+     * For checking a direct upload: forgets what this request knew about
+     * files and empties the listing cache (the upload bypassed both), then
+     * reads the first $bytes with one ranged GET, or with $bytes = 0 only
+     * the size (one HEAD).
+     *
+     * @return array{head: string, size: int}|false false: no such file
+     */
+    public function inspectUpload(string $path, int $bytes): array|false
+    {
+        $this->forget();
+        $key = $this->fileKey($path);
+        try {
+            if ($bytes <= 0) {
+                $result = $this->client()->headObject(['Bucket' => $this->bucket, 'Key' => $key]);
+
+                return ['head' => '', 'size' => (int)($result['ContentLength'] ?? 0)];
+            }
+            $result = $this->client()->getObject(['Bucket' => $this->bucket, 'Key' => $key, 'Range' => 'bytes=0-' . ($bytes - 1)]);
+            $range = (string)($result['ContentRange'] ?? '');
+            $size = preg_match('#/(\d+)$#', $range, $m) ? (int)$m[1] : (int)($result['ContentLength'] ?? 0);
+
+            return ['head' => (string)$result['Body'], 'size' => $size];
+        } catch (AwsException $e) {
+            if (ErrorDescriber::isNotFound($e)) {
+                return false;
+            }
+            if ($e->getStatusCode() === 416) {
+                return ['head' => '', 'size' => 0]; // an empty object has no first byte
+            }
+            throw $e;
+        }
     }
 
     private function client(): S3ClientInterface
