@@ -8,6 +8,15 @@ Unreleased (1.1.0)
   thumbnails stay in the browser cache. Images over private_thumb_max_mb
   show an icon. Nothing is published: TVs output nothing, getObjectUrl()
   is false outside the manager, and editors insert plain paths
+- PHP API (R2MediaSource\Api, semantic versioning from 1.1.0): R2::source()
+  and Files with url, signedUrl (with download names, never inline), exists,
+  info, list, read, readStream, write, upload, move, copy, delete,
+  createFolder and deleteFolder. The manager's safety rules apply to every
+  write; errors are R2Exception with a stable reason
+- Snippets r2Url and r2List (category "R2MediaSource"). Private sources
+  only with their new snippet_access property on
+- Uninstall also removes the snippets (and the category if nothing else is
+  in it), after a reinstall or upgrade too
 
 R2MediaSource 1.0.0-pl
 ====================================

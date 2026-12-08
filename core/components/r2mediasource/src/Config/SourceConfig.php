@@ -51,6 +51,7 @@ final class SourceConfig
         public readonly bool $private = false,
         public readonly int $signedUrlTtl = self::DEFAULT_SIGNED_URL_TTL,
         public readonly int $privateThumbMaxBytes = self::DEFAULT_PRIVATE_THUMB_MAX_MB * 1024 * 1024,
+        public readonly bool $snippetAccess = false,
     ) {
     }
 
@@ -156,6 +157,7 @@ final class SourceConfig
             private: $private,
             signedUrlTtl: $signedTtl,
             privateThumbMaxBytes: $thumbMax * 1024 * 1024,
+            snippetAccess: self::toBool($p['snippet_access'] ?? false),
         );
     }
 

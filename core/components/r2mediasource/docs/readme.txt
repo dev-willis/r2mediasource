@@ -1,7 +1,7 @@
 --------------------
 R2MediaSource
 --------------------
-Version: 1.0.0-pl
+Version: 1.1.0-pl
 Requires: MODX 3.0+, PHP 8.1+ (sodium, fileinfo, mbstring, curl)
 
 Adds Cloudflare R2 as a media source type: public buckets served from a
@@ -50,6 +50,8 @@ Properties
   attachment_extensions  Extensions served as downloads rather than shown
                       in the browser. Default html,htm,xhtml,shtml,xml,
                       svg,svgz,js,mjs.
+  snippet_access      Private buckets: let the snippets link to files.
+                      Default off.
   The usual allowedFileTypes, imageExtensions, skipFiles and skipExtensions
   work as on a file media source.
 
@@ -89,6 +91,41 @@ Private buckets
       other extras are empty outside the manager.
     - Choosing a private file in a rich-text editor inserts its plain path,
       not a link that would stop working after an hour.
+
+Snippets
+  r2Url: the URL of one file.
+    [[r2Url? &source=`3` &path=`docs/report.pdf`]]
+    [[!r2Url? &source=`Private files` &path=`docs/report.pdf` &expires=`600` &download=`Report.pdf`]]
+    &source   media source ID or name
+    &path     file path in the source
+    &expires  private sources: seconds the link is valid (default: the
+              source's signed_url_ttl)
+    &download private sources: the browser saves the file under this name
+
+  r2List: the files of a folder.
+    [[r2List? &source=`3` &folder=`downloads` &tpl=`fileRow` &sortby=`modified` &sortdir=`desc`]]
+    &folder ('' for the root), &tpl (chunk; without it a <ul> of links),
+    &extensions (e.g. `pdf,zip`), &sortby (name, modified, size), &sortdir
+    (asc, desc), &limit (0: all), &offset, &expires, &outputSeparator,
+    &toPlaceholder.
+    Chunk placeholders (HTML-escaped): [[+name]], [[+path]], [[+url]],
+    [[+size]], [[+size_formatted]], [[+modified]] (Unix time), [[+ext]],
+    [[+idx]]. Folders, skipFiles/skipExtensions and unsafe names are left
+    out. Listings use the listing cache.
+
+  Public sources give public URLs. Private sources give links that expire,
+  and only if the source's snippet_access property is on: anyone who can
+  edit a resource can place a snippet tag. Call snippets on private sources
+  uncached ([[!r2Url]], [[!r2List]]), or a cached page keeps links that
+  have expired. Problems give empty output and a line in the error log.
+
+PHP API
+  Snippets, plugins and other extras can use R2MediaSource\Api\R2:
+    $files = \R2MediaSource\Api\R2::source($modx, 3);
+    $url = $files->signedUrl('docs/report.pdf', 600);
+  It lists, reads, writes, uploads, moves, copies and deletes with the same
+  safety rules as the manager (but no user permission checks). See the
+  README on GitHub for the reference.
 
 Folders
   R2 has no real folders. A folder is an empty "name/" marker object plus

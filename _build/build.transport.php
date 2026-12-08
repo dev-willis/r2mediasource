@@ -7,7 +7,9 @@
  *         copied to _packages/
  */
 
+use MODX\Revolution\modCategory;
 use MODX\Revolution\modNamespace;
+use MODX\Revolution\modSnippet;
 use MODX\Revolution\modSystemSetting;
 use MODX\Revolution\modX;
 use MODX\Revolution\Transport\modPackageBuilder;
@@ -23,7 +25,7 @@ set_time_limit(0);
 
 const PKG_NAME = 'R2MediaSource';
 const PKG_NAME_LOWER = 'r2mediasource';
-const PKG_VERSION = '1.0.0';
+const PKG_VERSION = '1.1.0';
 const PKG_RELEASE = 'pl';
 
 $root = dirname(__DIR__) . '/';
@@ -116,6 +118,40 @@ foreach (require $sources['build'] . 'data/settings.php' as $key => $def) {
     $builder->putVehicle($settingVehicle);
 }
 $modx->log(modX::LOG_LEVEL_INFO, 'Packaged system settings.');
+
+/*
+ * Snippets r2Url and r2List, in category "R2MediaSource". Updated on upgrade
+ * (their code is a one-line call into the package's classes), removed on
+ * uninstall.
+ */
+/** @var modCategory $category */
+$category = $modx->newObject(modCategory::class);
+$category->set('category', PKG_NAME);
+$snippets = [];
+foreach (require $sources['build'] . 'data/snippets.php' as $name => $def) {
+    /** @var modSnippet $snippet */
+    $snippet = $modx->newObject(modSnippet::class);
+    $snippet->fromArray(['name' => $name, 'description' => $def['description']], '', true, true);
+    $snippet->setContent(file_get_contents($sources['source_core'] . '/' . $def['file']));
+    $snippets[] = $snippet;
+}
+$category->addMany($snippets, 'Snippets');
+$categoryVehicle = $builder->createVehicle($category, [
+    xPDOTransport::UNIQUE_KEY => 'category',
+    xPDOTransport::PRESERVE_KEYS => false,
+    xPDOTransport::UPDATE_OBJECT => true,
+    xPDOTransport::RELATED_OBJECTS => true,
+    xPDOTransport::RELATED_OBJECT_ATTRIBUTES => [
+        'Snippets' => [
+            xPDOTransport::UNIQUE_KEY => 'name',
+            xPDOTransport::PRESERVE_KEYS => false,
+            xPDOTransport::UPDATE_OBJECT => true,
+        ],
+    ],
+]);
+$categoryVehicle->validate('php', $uninstallCheck);
+$builder->putVehicle($categoryVehicle);
+$modx->log(modX::LOG_LEVEL_INFO, 'Packaged ' . count($snippets) . ' snippets.');
 
 $builder->setPackageAttributes([
     'license' => file_get_contents($sources['docs'] . 'license.txt'),

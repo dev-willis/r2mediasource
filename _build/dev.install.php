@@ -7,11 +7,15 @@
  *    registers the media source type on every request
  *  - the namespace's system settings, created empty if missing (existing
  *    values are kept)
+ *  - the r2Url and r2List snippets in category "R2MediaSource" (their code is
+ *    a one-line call into src/Snippets, so the repo's classes run)
  *
  * Usage: php _build/dev.install.php
  */
 
+use MODX\Revolution\modCategory;
 use MODX\Revolution\modNamespace;
+use MODX\Revolution\modSnippet;
 use MODX\Revolution\modSystemSetting;
 use MODX\Revolution\modX;
 use MODX\Revolution\Sources\modMediaSource;
@@ -56,6 +60,18 @@ foreach (require __DIR__ . '/data/settings.php' as $key => $def) {
     }
     $setting->fromArray(['xtype' => $def['xtype'], 'namespace' => 'r2mediasource', 'area' => $def['area']]);
     $setting->save();
+}
+
+/* Snippets */
+$category = $modx->getObject(modCategory::class, ['category' => 'R2MediaSource']) ?: $modx->newObject(modCategory::class);
+$category->set('category', 'R2MediaSource');
+$category->save();
+foreach (require __DIR__ . '/data/snippets.php' as $name => $def) {
+    $snippet = $modx->getObject(modSnippet::class, ['name' => $name]) ?: $modx->newObject(modSnippet::class);
+    $snippet->fromArray(['name' => $name, 'description' => $def['description'], 'category' => $category->get('id')]);
+    $snippet->setContent(file_get_contents($corePath . $def['file']));
+    $snippet->save();
+    $modx->log(modX::LOG_LEVEL_INFO, "Snippet {$name}");
 }
 
 $modx->cacheManager->refresh();

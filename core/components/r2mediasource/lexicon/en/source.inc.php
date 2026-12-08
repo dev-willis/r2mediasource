@@ -19,6 +19,7 @@ $_lang['r2mediasource.prop.bucket_access_desc'] = 'Public: files are served from
 $_lang['r2mediasource.bucket_access.public'] = 'Public (custom domain)';
 $_lang['r2mediasource.bucket_access.private'] = 'Private (manager only)';
 $_lang['r2mediasource.prop.signed_url_ttl_desc'] = 'Private buckets: seconds the manager\'s file links stay valid (60 to 604800, i.e. 7 days). Links are reused for half this time so the browser can cache thumbnails.';
+$_lang['r2mediasource.prop.snippet_access_desc'] = 'Private buckets: let the r2Url and r2List snippets link to this source\'s files with expiring links. Off by default, because anyone who can edit a resource can place a snippet tag. Public buckets are always available to the snippets.';
 $_lang['r2mediasource.prop.private_thumb_max_mb_desc'] = 'Private buckets cannot use resized previews, so thumbnails load the original. Images larger than this many megabytes show a file icon instead (0: never show image thumbnails).';
 $_lang['r2mediasource.prop.prefix_desc'] = 'Optional folder inside the bucket to use as the root of this media source, e.g. "site/uploads". Users of this media source cannot see or change anything outside it. Leave empty to use the whole bucket.';
 $_lang['r2mediasource.prop.public_url_desc'] = 'The https URL the bucket is publicly served from, e.g. "https://media.example.com/". Use a custom domain connected to the bucket: r2.dev URLs are rate-limited and not meant for production. Do not include the prefix: it is added automatically.';

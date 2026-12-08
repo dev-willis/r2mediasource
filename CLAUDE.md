@@ -47,6 +47,11 @@ before changing behaviour.
   vehicle. Don't delete sources on uninstall.
 - 1.0.0-pl is published as a GitHub release and on the MODX extras
   repository (David submits to extras.modx.com).
+- The PHP API (`src/Api/`) is public and semver from 1.1.0; everything else
+  is `@internal`. It checks no user permissions (trusted code) but always
+  applies the manager's write rules. `signedUrl(download:)` only ever sets
+  `attachment`. Snippet logic lives in `src/Snippets/`; the snippet bodies
+  are one-line calls. Snippets on private sources need `snippet_access`.
 
 ## Working rules
 

@@ -24,7 +24,9 @@
  *   php tests/package.test.php <site core path> upgraded
  */
 
+use MODX\Revolution\modCategory;
 use MODX\Revolution\modNamespace;
+use MODX\Revolution\modSnippet;
 use MODX\Revolution\Sources\modMediaSource;
 use MODX\Revolution\modSystemSetting;
 use MODX\Revolution\modUser;
@@ -63,8 +65,8 @@ $ok = static function (bool $cond, string $msg) use (&$fail): void {
         $fail++;
     }
 };
-$signature = 'r2mediasource-1.0.0-pl';
-$previous = 'r2mediasource-0.4.0-dev';
+$signature = 'r2mediasource-1.1.0-pl';
+$previous = 'r2mediasource-1.0.0-pl';
 $sourceClass = 'R2MediaSource\\Sources\\R2MediaSource';
 $sourceProps = [
     'account_id' => str_repeat('ab', 16),
@@ -79,6 +81,18 @@ $install = static function (string $sig) use ($modx, $repo, $ok): void {
     $modx->error->reset();
     $r = $modx->runProcessor(Install::class, ['signature' => $sig]);
     $ok(!$r->isError(), "{$sig} installs" . ($r->isError() ? ': ' . $r->getMessage() : ''));
+};
+/** The package's snippets: name => category name. */
+$snippets = static function () use ($modx): array {
+    $out = [];
+    foreach (['r2Url', 'r2List'] as $name) {
+        $snippet = $modx->getObject(modSnippet::class, ['name' => $name]);
+        if ($snippet) {
+            $out[$name] = $modx->getObject(modCategory::class, $snippet->get('category'))?->get('category');
+        }
+    }
+
+    return $out;
 };
 /** Loads a source the way core does, from a fresh object. */
 $loadSource = static fn (string $name) => $modx->getObject(modMediaSource::class, ['name' => $name]);
@@ -117,7 +131,8 @@ switch ($phase) {
 
         $install($signature);
         $ok(is_file($componentDir . 'src/Support/ContentCheck.php') && is_file($componentDir . 'src/Support/ListingCache.php'), 'new files installed by the upgrade');
-        $ok(str_contains((string)file_get_contents($componentDir . 'docs/readme.txt'), 'Version: 1.0.0-pl'), 'docs replaced');
+        $ok(str_contains((string)file_get_contents($componentDir . 'docs/readme.txt'), 'Version: 1.1.0-pl'), 'docs replaced');
+        $ok($snippets() === ['r2Url' => 'R2MediaSource', 'r2List' => 'R2MediaSource'], 'snippets added by the upgrade');
         $ok($modx->getObject(modSystemSetting::class, 'r2mediasource.access_key_id')?->get('value') === 'KEPT-ON-UPGRADE'
             && $modx->getObject(modSystemSetting::class, 'r2mediasource.secret_access_key')?->get('value') === 'SECRET-KEPT', 'token in the settings kept');
         $previousPackage = $modx->getObject(modTransportPackage::class, ['signature' => $previous]);
@@ -156,6 +171,9 @@ switch ($phase) {
         $source = $loadSource('pkgtest source');
         $ok($source instanceof $sourceClass && $source->initialize() === true, 'it initializes with a token in its properties: ' . json_encode($source?->getErrors()));
         $ok($source->getObjectUrl('x.png') === 'https://media.example.com/site/x.png', 'it builds public URLs without any request');
+        $ok($snippets() === ['r2Url' => 'R2MediaSource', 'r2List' => 'R2MediaSource'], 'snippets r2Url and r2List installed in category R2MediaSource');
+        $ok($modx->runSnippet('r2Url', ['source' => (string)$source->get('id'), 'path' => 'a b.pdf']) === 'https://media.example.com/site/a%20b.pdf', 'r2Url runs on the installed code');
+        $ok(\R2MediaSource\Api\R2::source($modx, (int)$source->get('id'))->url('x.png') === 'https://media.example.com/site/x.png', 'PHP API available');
         $ok(($source->getProperties()['secret_access_key']['value'] ?? null) === '********', 'its secret is masked for the edit page');
         $modx->lexicon->load('r2mediasource:source');
         $text = $modx->lexicon('r2mediasource.err_content_mismatch', ['name' => 'a.jpg', 'ext' => 'jpg']);
@@ -199,6 +217,7 @@ switch ($phase) {
         $ok($modx->getObject(modSystemSetting::class, 'r2mediasource.access_key_id')?->get('value') === 'STILL-HERE'
             && $modx->getObject(modSystemSetting::class, 'r2mediasource.secret_access_key') !== null, 'settings untouched');
         $ok($loadSource('pkgtest blocks uninstall') instanceof $sourceClass, 'source untouched and still works');
+        $ok(count($snippets()) === 2, 'snippets untouched');
         $loadSource('pkgtest blocks uninstall')?->remove();
         break;
 
@@ -223,6 +242,7 @@ switch ($phase) {
         $ok($modx->getCount(modTransportPackage::class, ['package_name' => 'r2mediasource']) === 0, 'package records removed');
         $ok(!$typeListed(), 'type no longer listed');
         $ok($modx->getCount(modSystemSetting::class, ['namespace' => 'r2mediasource']) === 0, 'settings (and any token) removed');
+        $ok($snippets() === [] && !$modx->getObject(modCategory::class, ['category' => 'R2MediaSource']), 'snippets and their category removed');
         break;
 
     default:

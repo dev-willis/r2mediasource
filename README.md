@@ -11,8 +11,8 @@ core, so the package contains no `vendor/` directory.
 > **Status: 1.0.0-pl.** Browsing, previews, viewing, downloading, uploads,
 > folders, editing, renaming, moving and deleting, with a folder listing
 > cache, optional resized previews (Cloudflare Image Transformations) and
-> multipart uploads and copies. **1.1 in progress:** private buckets (done,
-> M7), then a PHP API and snippets (M8).
+> multipart uploads and copies. **1.1 (unreleased):** private buckets
+> (manager-only), a PHP API and the `r2Url`/`r2List` snippets.
 
 ## Why not the core S3 media source?
 
@@ -47,6 +47,49 @@ Flysystem API directly as well as the media source methods.
 | Any write | also empties the bucket's cached listings (no request) |
 | Any ACL call | never |
 
+## PHP API
+
+Everything in the `R2MediaSource\Api` namespace follows semantic versioning
+from 1.1.0; other classes are internal.
+
+```php
+use R2MediaSource\Api\R2;
+use R2MediaSource\Api\R2Exception;
+
+$files = R2::source($modx, 3);                  // id or name; no request
+$files->url('docs/a.pdf');                      // public URL (not_public on private sources)
+$files->signedUrl('docs/a.pdf', 600);           // presigned GET, valid >= 600 s, any source
+$files->signedUrl('docs/a.pdf', 600, download: 'Report.pdf');  // always "attachment"
+$files->exists('docs/a.pdf');                   // 1 HEAD
+$files->info('docs/a.pdf');                     // FileInfo: path, size, lastModified, extension, mimeType
+$files->list('docs');                           // list<FileInfo|FolderInfo>; listing cache
+$files->list('docs', recursive: true, limit: 100);
+$files->read('docs/a.txt');                     // string, up to 16 MB
+$files->readStream('docs/big.zip');             // resource
+$files->write('docs/new.txt', 'text');          // string or stream; overwrite: false to refuse existing
+$files->upload('/tmp/photo.jpg', 'photos/photo.jpg');   // streamed, multipart above the threshold
+$files->move('a.jpg', 'archive/a.jpg');         // also copy(); overwrite: false by default
+$files->delete('docs/a.pdf');                   // missing file is not an error
+$files->createFolder('archive/2026');
+$files->deleteFolder('archive');                // limited by max_rename_objects
+
+try { … } catch (R2Exception $e) { $e->reason; }  // stable reason, see the class constants
+```
+
+- **Trust:** the API is for code the site owner installs. It does not check
+  the current user's permissions or media source policies, but always
+  applies the manager's rules: no leaving the prefix, safe names, allowed
+  extensions (`allowedFileTypes`, else `upload_files`; never a name a web
+  server would run), the image content check, Content-Type and disposition
+  from the name, and listing cache invalidation.
+- **Reasons** (`R2Exception::…`): `not_r2_source`, `config`, `invalid_path`,
+  `not_allowed`, `content_mismatch`, `not_found`, `exists`, `too_large`,
+  `not_public`, `invalid_argument`, `request_failed` (details in the MODX
+  error log, never credentials).
+- URLs are built locally (no requests). `signedUrl()` returns the same URL
+  for a while, so pages and browsers can cache it.
+- It fires no `OnFileManager*` events.
+
 ## Layout
 
 ```
@@ -67,6 +110,8 @@ core/components/r2mediasource/
   src/Sources/              the media source class and its xPDO map
   src/Support/              path checks, error descriptions, listing cache,
                             content check, signing windows
+  src/Api/                  the public PHP API (semver)
+  src/Snippets/             r2Url and r2List (elements/snippets/ call these)
   lexicon/ docs/
 ```
 
@@ -92,6 +137,7 @@ ddev exec php tests/config.test.php     # no database: class map, properties, va
 ddev exec php tests/manager.test.php    # dev site: manager processors, error log
 ddev exec php tests/browse.test.php     # browsing against an in-process fake R2 (tests/lib/FakeR2.php)
 ddev exec php tests/write.test.php      # uploads, folders, renames, moves (also between two buckets), deletes against the fake
+ddev exec php tests/api.test.php        # PHP API and snippets against the fake (run _build/dev.install.php first)
 ```
 
 `tests/live.test.php <source id> [folder] [--write]` runs checks against a real

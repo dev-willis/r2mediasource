@@ -11,17 +11,17 @@
 | 4 | Content-type policy | done: headers in M3, the content check in M5 |
 | 5 | Listing cache, image transforms, multipart uploads and copies, content check | committed `bb4e49b`; design in `design/M5.md` |
 | 6 | Build, docs, tests polish, release 1.0.0-pl | committed `f559d8c`, tagged `v1.0.0-pl`, GitHub release |
-| 7 | Private buckets (manager-only, presigned URLs) | built and tested against the fake, **not committed**; live test waits on David's private bucket |
-| 8 | PHP API and snippets | designed (`design/M7.md`), not started |
+| 7 | Private buckets (manager-only, presigned URLs) | committed `138112e`; private live test not yet run |
+| 8 | PHP API and snippets | committed ("Milestone 8"), tested on the fake, package and public source 81 |
 
 ## Environment
 
 - **The DDEV database is intact.** If it looks empty, run `ddev describe`
   and start DDEV before assuming data loss (DDEV being stopped was the cause
   once before).
-- **Last full results (2026-12-07):** 46/46/82/140 checks
-  (config/manager/browse/write), all passing; package test passing in
-  both scenarios (1.0.0-pl); `live.test.php 81 r2ms-test
+- **Last full results (2026-12-07):** 46/46/82/140/63 checks
+  (config/manager/browse/write/api), all passing; package test passing in
+  both scenarios (1.1.0-pl); `live.test.php 81 r2ms-test
   --write` passing, including a 12 MiB multipart upload and a resized
   thumbnail from Cloudflare Image Transformations.
 - **Remote:** public GitHub repo https://github.com/dev-willis/r2mediasource (public since 2026-12-07)
@@ -34,14 +34,33 @@
 
 1. **Private live test (M7):** David turns public access off on a second
    bucket and creates a media source for it (bucket_access Private, empty
-   public_url, its own token). Then run
-   `live.test.php <id> --write` and commit "Milestone 7".
-2. **M8:** PHP API (`R2MediaSource\Api`) and the `r2Url`/`r2List` snippets,
-   per `design/M7.md`, with `snippet_access` gating private sources.
+   public_url, its own token). Then run `live.test.php <id> --write`. M7
+   and M8 were committed and pushed before this test at David's request
+   (2026-12-07); fix anything it finds in a follow-up commit.
+2. **Release 1.1.0-pl** after that, like 1.0.0-pl (tag, GitHub release
+   with `_packages/r2mediasource-1.1.0-pl.transport.zip`), when David says.
 3. **MODX extras repository:** David submits the 1.0.0-pl zip.
 4. **Moves between two real buckets** (T-044): the second bucket can serve
    here too.
 5. **Copies over 5 GiB** are tested against the fake only.
+
+## Milestone 8 (2026-12-07)
+
+- `R2MediaSource\Api`: `R2::source()`, `Files`, `FileInfo`, `FolderInfo`,
+  `R2Exception` (stable `reason`). Write rules come from the source class
+  (`apiWriteRefusal()` and friends, `@internal`), so the API and the
+  manager can't drift apart.
+- Snippets `r2Url`/`r2List`: logic in `src/Snippets/`, bodies in
+  `elements/snippets/` are one-line calls; `_build/data/snippets.php` lists
+  them for the build and for `dev.install.php` (run it to get them on the
+  dev site; `api.test.php` needs them).
+- Packaging: a category vehicle with the snippets (and the uninstall check).
+  After a reinstall or upgrade core treats them as pre-existing and keeps
+  them on uninstall, so the uninstall resolver removes them, and the
+  category if nothing else is in it.
+- `api.test.php` runs in the `web` context (where snippets run).
+- `_packages/r2mediasource-1.0.0-pl.transport.zip` is the "previous" for the
+  upgrade test.
 
 ## Milestone 7 (2026-12-07)
 

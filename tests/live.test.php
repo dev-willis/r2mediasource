@@ -245,6 +245,29 @@ if ($write) {
         echo "SKIP image_transform is off for this source\n";
     }
 
+    // The PHP API on the real bucket (no test HTTP handler: the SDK's own).
+    $api = \R2MediaSource\Api\R2::source($modx, $sourceId);
+    $api->write("{$dir}/api/note.txt", 'written by the API');
+    $info = $api->info("{$dir}/api/note.txt");
+    $ok($info->size === 18 && str_starts_with($info->mimeType, 'text/plain'), 'API: write and info: ' . $info->size . ' bytes, ' . $info->mimeType);
+    $ok(array_map(static fn ($e) => $e->name(), $api->list("{$dir}/api")) === ['note.txt'], 'API: list');
+    $link = $api->signedUrl("{$dir}/api/note.txt", 120, download: 'Nötiz.txt');
+    $body = @file_get_contents($link, false, stream_context_create(['http' => ['timeout' => 15, 'ignore_errors' => true]]));
+    $disposition = '';
+    foreach ($http_response_header ?? [] as $line) {
+        if (stripos($line, 'content-disposition:') === 0) { $disposition = trim(substr($line, 20)); }
+    }
+    $ok($body === 'written by the API' && str_contains($disposition, "filename*=UTF-8''N%C3%B6tiz.txt"), 'API: signed download link works on R2: ' . $disposition);
+    $ok($api->read("{$dir}/api/note.txt") === 'written by the API', 'API: read');
+    $api->delete("{$dir}/api/note.txt");
+    $ok(!$api->exists("{$dir}/api/note.txt"), 'API: delete');
+    try {
+        $api->write("{$dir}/api/x.php", '<?php');
+        $ok(false, 'API refuses a .php file');
+    } catch (\R2MediaSource\Api\R2Exception $e) {
+        $ok($e->reason === 'not_allowed', 'API refuses a .php file: ' . $e->reason);
+    }
+
     $s = $fresh();
     $ok($s->renameObject("{$dir}/page.html", 'page.txt'), 'rename with new extension (CopyObject REPLACE): ' . json_encode($s->getErrors()));
     $h = $headers((string)$s->getObjectUrl("{$dir}/page.txt"));

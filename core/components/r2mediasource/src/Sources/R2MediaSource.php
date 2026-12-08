@@ -1396,6 +1396,83 @@ class R2MediaSource extends modMediaSource
             . '" style="object-fit:contain" loading="lazy" alt="' . self::html($name) . '">';
     }
 
+    /**
+     * The adapter of an initialized source, for R2MediaSource\Api.
+     *
+     * @internal not part of the public API
+     */
+    public function apiAdapter(): ?R2Adapter
+    {
+        return $this->filesystem && $this->adapter instanceof R2Adapter ? $this->adapter : null;
+    }
+
+    /**
+     * Why a file may not be written at $path, with the manager's rules (safe
+     * names, allowed and skipped extensions, nothing a web server would run),
+     * or null if it may. For R2MediaSource\Api.
+     *
+     * @internal not part of the public API
+     * @return 'invalid_path'|'not_allowed'|null
+     */
+    public function apiWriteRefusal(string $path): ?string
+    {
+        $normalized = PathGuard::tryNormalize($path);
+        if ($normalized === null || $normalized === '') {
+            return 'invalid_path';
+        }
+        foreach (explode('/', $normalized) as $segment) {
+            if (trim($segment) !== $segment || !PathGuard::isDisplaySafe($segment)) {
+                return 'invalid_path';
+            }
+        }
+        $properties = $this->getPropertyListWithDefaults();
+        $allowed = self::extensionList($properties['allowedFileTypes'] ?? '')
+            ?: self::extensionList($this->xpdo->getOption('upload_files', null, ''));
+        $ext = self::extension($normalized);
+        if (($allowed && !in_array($ext, $allowed, true)) || in_array($ext, self::extensionList($properties['skipExtensions'] ?? ''), true)
+            || self::isServerExecutable(basename($normalized))) {
+            return 'not_allowed';
+        }
+
+        return null;
+    }
+
+    /**
+     * Whether a folder name is one the manager can show safely.
+     *
+     * @internal not part of the public API
+     */
+    public function apiFolderRefusal(string $path): ?string
+    {
+        $normalized = PathGuard::tryNormalize($path);
+        if ($normalized === null || $normalized === '') {
+            return 'invalid_path';
+        }
+        foreach (explode('/', $normalized) as $segment) {
+            if (trim($segment) !== $segment || !PathGuard::isDisplaySafe($segment)) {
+                return 'invalid_path';
+            }
+        }
+
+        return null;
+    }
+
+    /**
+     * skipFiles and skipExtensions of this source, for the r2List snippet.
+     *
+     * @internal not part of the public API
+     * @return array{names: list<string>, extensions: list<string>}
+     */
+    public function apiSkipped(): array
+    {
+        $properties = $this->getPropertyListWithDefaults();
+
+        return [
+            'names' => array_values(array_filter(array_map('trim', explode(',', (string)($properties['skipFiles'] ?? ''))), 'strlen')),
+            'extensions' => self::extensionList($properties['skipExtensions'] ?? ''),
+        ];
+    }
+
     private function r2(): R2Adapter
     {
         return $this->adapter;
@@ -1545,6 +1622,7 @@ class R2MediaSource extends modMediaSource
             'image_transform' => $own('image_transform', 'combo-boolean', false),
             'signed_url_ttl' => $own('signed_url_ttl', 'numberfield', SourceConfig::DEFAULT_SIGNED_URL_TTL),
             'private_thumb_max_mb' => $own('private_thumb_max_mb', 'numberfield', SourceConfig::DEFAULT_PRIVATE_THUMB_MAX_MB),
+            'snippet_access' => $own('snippet_access', 'combo-boolean', false),
             'listing_cache_ttl' => $own('listing_cache_ttl', 'numberfield', SourceConfig::DEFAULT_LISTING_CACHE_TTL),
             'multipart_threshold' => $own('multipart_threshold', 'numberfield', SourceConfig::DEFAULT_MULTIPART_THRESHOLD_MB),
             'max_rename_objects' => $own('max_rename_objects', 'numberfield', SourceConfig::DEFAULT_MAX_RENAME_OBJECTS),
