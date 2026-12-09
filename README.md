@@ -13,7 +13,7 @@ core, so the package contains no `vendor/` directory.
 > cache, optional resized previews (Cloudflare Image Transformations) and
 > multipart uploads and copies. **1.1.0-pl:** private buckets
 > (manager-only), a PHP API with direct uploads, and the `r2Url`/`r2List`
-> snippets.
+> snippets. **1.2.0-pl:** a per-source upload size limit (`upload_max_mb`).
 
 ## Why not the core S3 media source?
 
@@ -70,7 +70,8 @@ $files->list('docs');                           // list<FileInfo|FolderInfo>; li
 $files->list('docs', recursive: true, limit: 100);
 $files->read('docs/a.txt');                     // string, up to 16 MB
 $files->readStream('docs/big.zip');             // resource
-$files->write('docs/new.txt', 'text');          // string or stream; overwrite: false to refuse existing
+$files->write('docs/new.txt', 'text');          // string or stream; overwrite: false to refuse existing;
+                                                // too_large over the source's upload_max_mb, if set
 $files->upload('/tmp/photo.jpg', 'photos/photo.jpg');   // streamed, multipart above the threshold
 $files->move('a.jpg', 'archive/a.jpg');         // also copy(); overwrite: false by default
 $files->delete('docs/a.pdf');                   // missing file is not an error
@@ -114,14 +115,15 @@ $files->abortUpload('video/talk.mp4', $id);     // to give up; already gone is n
   `completeUpload()` (R2 does not keep it from the start), which then aborts
   the upload and throws `exists`; `startUpload()` checks early as well.
 - **`size`** makes R2 accept exactly that many bytes; it is checked against
-  `upload_maxsize` (`too_large`). Without it, the holder of the URL can upload
+  the source's upload limit (`too_large`): its `upload_max_mb`, else the
+  `upload_maxsize` setting. Without it, the holder of the URL can upload
   up to 5 GiB until `verify()` runs.
 - **Call `verify()` after every direct upload.** Until then the content
   check has not run (an image name can hold anything, though always with
   the signed type and disposition) and listings may not show the file: a
   single PUT bypasses the listing cache. `verify()` empties the cache, and
   deletes the file and throws if an image doesn't match its extension
-  (`content_mismatch`) or the file is over `upload_maxsize` (`too_large`).
+  (`content_mismatch`) or the file is over the upload limit (`too_large`).
   `completeUpload()` empties the cache too.
 - **Multipart parts must be equal in size** (except the last), at least
   5 MiB, at most 10,000 of them: R2's rule. `completeUpload()` throws

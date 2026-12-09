@@ -134,6 +134,18 @@ $ok($errorsFor(['image_transform' => '1'] + $priv) === ['image_transform'], 'pri
 $ok($errorsFor(['signed_url_ttl' => '59'] + $priv) === ['signed_url_ttl'] && $errorsFor(['signed_url_ttl' => '604801'] + $priv) === ['signed_url_ttl'] && $errorsFor(['signed_url_ttl' => 'x'] + $priv) === ['signed_url_ttl'], 'signed_url_ttl outside 60..604800 refused');
 $ok(C::fromProperties(['signed_url_ttl' => '604800', 'private_thumb_max_mb' => '0'] + $priv)->privateThumbMaxBytes === 0, '7 days and 0 MB accepted');
 $ok($errorsFor(['private_thumb_max_mb' => '-1'] + $priv) === ['private_thumb_max_mb'] && $errorsFor(['private_thumb_max_mb' => '1025'] + $priv) === ['private_thumb_max_mb'], 'private_thumb_max_mb outside 0..1024 refused');
+$ok(C::fromProperties($good0)->uploadMaxBytes === null && C::fromProperties(['upload_max_mb' => ' '] + $good0)->uploadMaxBytes === null, 'upload_max_mb empty: the site setting applies');
+$ok(C::fromProperties(['upload_max_mb' => '0.5'] + $good0)->uploadMaxBytes === 524288 && C::fromProperties(['upload_max_mb' => ' 200 '] + $good0)->uploadMaxBytes === 200 * 1024 * 1024
+    && C::fromProperties(['upload_max_mb' => '5237760'] + $good0)->uploadMaxBytes === C::MAX_OBJECT_BYTES, 'upload_max_mb: decimals, trimmed, up to R2\'s largest object');
+$bad = [];
+foreach (['0', '0.0000001', '-1', 'abc', '1e3', '1,5', '5237761', '99999999'] as $v) {
+    if ($errorsFor(['upload_max_mb' => $v] + $good0) !== ['upload_max_mb']) {
+        $bad[] = $v;
+    }
+}
+$ok($bad === [], 'upload_max_mb: zero, negative, non-numbers and more than R2 holds refused: ' . json_encode($bad));
+$defaults = $xpdo->newObject($cls)->getDefaultProperties();
+$ok(($defaults['upload_max_mb']['value'] ?? null) === '', 'upload_max_mb property, empty by default');
 $w = R2MediaSource\Support\SigningWindow::for(1_000_000_123, 3600);
 $ok($w === ['start' => 999_999_000, 'expires' => 1_000_002_600, 'maxAge' => 1800], 'signing window: start rounded down to half the TTL');
 $ok(R2MediaSource\Support\SigningWindow::for(1_000_000_799, 3600)['start'] === 999_999_000 && R2MediaSource\Support\SigningWindow::for(1_000_000_800, 3600)['start'] === 1_000_000_800, 'same start within a window, next window after half the TTL');

@@ -30,6 +30,8 @@ final class SourceConfig
     public const MAX_SIGNED_URL_TTL = 604800;
     /** Largest image (MB) a private source shows as a thumbnail; 0 shows none. */
     public const DEFAULT_PRIVATE_THUMB_MAX_MB = 2;
+    /** R2's largest object, as R2Adapter::MAX_OBJECT_BYTES: the highest upload_max_mb */
+    public const MAX_OBJECT_BYTES = 5 * 1024 * 1024 * 1024 * 1024 - 5 * 1024 * 1024 * 1024;
     public const DEFAULT_ATTACHMENT_EXTENSIONS = 'html,htm,xhtml,shtml,xml,svg,svgz,js,mjs';
     /** S3/R2 object keys are limited to 1024 bytes; keep room for file names. */
     public const MAX_PREFIX_BYTES = 512;
@@ -52,6 +54,8 @@ final class SourceConfig
         public readonly int $signedUrlTtl = self::DEFAULT_SIGNED_URL_TTL,
         public readonly int $privateThumbMaxBytes = self::DEFAULT_PRIVATE_THUMB_MAX_MB * 1024 * 1024,
         public readonly bool $snippetAccess = false,
+        /** upload_max_mb in bytes; null: the site's upload_maxsize applies */
+        public readonly ?int $uploadMaxBytes = null,
     ) {
     }
 
@@ -122,6 +126,19 @@ final class SourceConfig
             $errors['private_thumb_max_mb'] = 'r2mediasource.err_private_thumb_max_mb';
         }
 
+        // Megabytes, decimals allowed (0.5 = 512 KB); empty: the site's
+        // upload_maxsize. Up to R2's largest object.
+        $uploadMax = null;
+        $uploadMaxMb = trim((string)($p['upload_max_mb'] ?? ''));
+        if ($uploadMaxMb !== '') {
+            $bytes = preg_match('/^\d{1,7}(\.\d{1,6})?$/D', $uploadMaxMb) ? (int)round((float)$uploadMaxMb * 1024 * 1024) : 0;
+            if ($bytes < 1 || $bytes > self::MAX_OBJECT_BYTES) {
+                $errors['upload_max_mb'] = 'r2mediasource.err_upload_max_mb';
+            } else {
+                $uploadMax = $bytes;
+            }
+        }
+
         $ttl = self::toInt($p['listing_cache_ttl'] ?? self::DEFAULT_LISTING_CACHE_TTL);
         if ($ttl === null || $ttl < 0 || $ttl > self::MAX_LISTING_CACHE_TTL) {
             $errors['listing_cache_ttl'] = 'r2mediasource.err_listing_cache_ttl';
@@ -158,6 +175,7 @@ final class SourceConfig
             signedUrlTtl: $signedTtl,
             privateThumbMaxBytes: $thumbMax * 1024 * 1024,
             snippetAccess: self::toBool($p['snippet_access'] ?? false),
+            uploadMaxBytes: $uploadMax,
         );
     }
 

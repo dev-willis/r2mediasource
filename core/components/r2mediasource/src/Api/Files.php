@@ -264,12 +264,15 @@ final class Files
      *
      * @param string|resource $contents
      *
-     * @throws R2Exception invalid_path, not_allowed, content_mismatch, exists, request_failed
+     * Refused (too_large) over the source's upload_max_mb, if it sets one.
+     *
+     * @throws R2Exception invalid_path, not_allowed, content_mismatch, exists, too_large, request_failed
      */
     public function write(string $path, mixed $contents, bool $overwrite = true): void
     {
         $file = $this->writablePath($path);
         if (is_string($contents)) {
+            $this->checkWriteSize($file, strlen($contents));
             $this->checkContent($file, substr($contents, 0, ContentCheck::HEAD_BYTES));
             $this->checkOverwrite($file, $overwrite);
             try {
@@ -292,7 +295,9 @@ final class Files
         $offset = ftell($stream) ?: 0;
         $head = (string)fread($stream, ContentCheck::HEAD_BYTES);
         fseek($stream, $offset);
+        $total = fstat($stream)['size'] ?? null;
         try {
+            $this->checkWriteSize($file, $total === null ? null : max(0, $total - $offset));
             $this->checkContent($file, $head);
             $this->checkOverwrite($file, $overwrite);
             $this->filesystem->writeStream($file, $stream);
@@ -306,7 +311,8 @@ final class Files
     }
 
     /**
-     * Uploads a local file, streamed from disk.
+     * Uploads a local file, streamed from disk. Refused (too_large) over the
+     * source's upload_max_mb, if it sets one.
      *
      * @throws R2Exception invalid_argument, invalid_path, not_allowed, content_mismatch, exists, too_large, request_failed
      */
@@ -428,7 +434,7 @@ final class Files
      * @param bool $overwrite false: R2 refuses the upload (412) if the file
      *        exists when it arrives
      * @param int|null $size if given, R2 accepts exactly this many bytes;
-     *        checked against upload_maxsize
+     *        checked against the upload limit (upload_max_mb, else upload_maxsize)
      *
      * @return array{url: string, method: string, headers: array<string, string>}
      *
@@ -443,7 +449,7 @@ final class Files
                 throw new R2Exception(R2Exception::INVALID_ARGUMENT, 'The size cannot be negative.');
             }
             if ($size > $this->maxUploadBytes()) {
-                throw new R2Exception(R2Exception::TOO_LARGE, 'The file is larger than upload_maxsize allows.');
+                throw new R2Exception(R2Exception::TOO_LARGE, 'The file is larger than this source\'s upload limit.');
             }
             if ($size > R2Adapter::MAX_SINGLE_PART_BYTES) {
                 throw new R2Exception(R2Exception::TOO_LARGE, 'Files over 5 GiB need a multipart upload.');
@@ -556,7 +562,8 @@ final class Files
     /**
      * Checks a file uploaded directly and empties the listing cache. Images
      * get the content check on their first bytes (one ranged GET), other
-     * files a HEAD. A file that fails, or is larger than upload_maxsize, is
+     * files a HEAD. A file that fails, or is over the upload limit (upload_max_mb,
+     * else upload_maxsize), is
      * deleted.
      *
      * @return bool false if there is no such file (yet)
@@ -577,8 +584,8 @@ final class Files
             return false;
         }
         if ($found['size'] > $this->maxUploadBytes()) {
-            $this->reject($file, 'larger than upload_maxsize');
-            throw new R2Exception(R2Exception::TOO_LARGE, '"' . basename($file) . '" is larger than upload_maxsize allows; it was deleted.');
+            $this->reject($file, 'larger than the upload limit');
+            throw new R2Exception(R2Exception::TOO_LARGE, '"' . basename($file) . '" is larger than this source\'s upload limit; it was deleted.');
         }
         if ($bytes > 0 && !ContentCheck::matches($ext, $found['head'])) {
             $this->reject($file, 'not a valid .' . $ext . ' file');
@@ -709,11 +716,22 @@ final class Files
         return new R2Exception(R2Exception::REQUEST_FAILED, 'Could not ' . $action . ' "' . $path . '".', $e);
     }
 
+    /** The source's upload_max_mb, else the site's upload_maxsize. */
     private function maxUploadBytes(): int
     {
-        $limit = (int)$this->modx->getOption('upload_maxsize', null, 1048576);
+        return $this->source->maxUploadBytes();
+    }
 
-        return $limit > 0 ? min($limit, R2Adapter::MAX_OBJECT_BYTES) : R2Adapter::MAX_OBJECT_BYTES;
+    /**
+     * write() and upload(): refused over the source's own upload_max_mb. Without
+     * one they have no limit (as in 1.1), because they also serve code that
+     * writes generated files.
+     */
+    private function checkWriteSize(string $file, ?int $size): void
+    {
+        if ($size !== null && $this->source->hasOwnUploadLimit() && $size > $this->maxUploadBytes()) {
+            throw new R2Exception(R2Exception::TOO_LARGE, '"' . basename($file) . '" is larger than this source\'s upload_max_mb allows.');
+        }
     }
 
     private function reject(string $file, string $why): void

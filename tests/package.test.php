@@ -65,8 +65,8 @@ $ok = static function (bool $cond, string $msg) use (&$fail): void {
         $fail++;
     }
 };
-$signature = 'r2mediasource-1.1.0-pl';
-$previous = 'r2mediasource-1.0.0-pl';
+$signature = 'r2mediasource-1.2.0-pl';
+$previous = 'r2mediasource-1.1.0-pl';
 $sourceClass = 'R2MediaSource\\Sources\\R2MediaSource';
 $sourceProps = [
     'account_id' => str_repeat('ab', 16),
@@ -131,7 +131,7 @@ switch ($phase) {
 
         $install($signature);
         $ok(is_file($componentDir . 'src/Support/ContentCheck.php') && is_file($componentDir . 'src/Support/ListingCache.php'), 'new files installed by the upgrade');
-        $ok(str_contains((string)file_get_contents($componentDir . 'docs/readme.txt'), 'Version: 1.1.0-pl'), 'docs replaced');
+        $ok(str_contains((string)file_get_contents($componentDir . 'docs/readme.txt'), 'Version: 1.2.0-pl'), 'docs replaced');
         $ok($snippets() === ['r2Url' => 'R2MediaSource', 'r2List' => 'R2MediaSource'], 'snippets added by the upgrade');
         $ok($modx->getObject(modSystemSetting::class, 'r2mediasource.access_key_id')?->get('value') === 'KEPT-ON-UPGRADE'
             && $modx->getObject(modSystemSetting::class, 'r2mediasource.secret_access_key')?->get('value') === 'SECRET-KEPT', 'token in the settings kept');

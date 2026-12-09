@@ -59,6 +59,12 @@ before changing behaviour.
   completion for multipart). `verify()` deletes files that fail the image
   check or exceed `upload_maxsize`. ETags come from the client (CORS
   `ExposeHeaders: ETag`), not ListParts.
+- Per-source upload limit (2026-12-09): `upload_max_mb` **replaces**
+  `upload_maxsize` for its source, higher or lower (David's choice over
+  "stricter only"); `R2MediaSource::maxUploadBytes()` is the one place it is
+  computed. API `write()`/`upload()` check it only when it is set (no limit
+  in 1.1). Core's upload dialog still caps manager uploads at
+  `upload_maxsize` in the browser.
 
 ## Working rules
 

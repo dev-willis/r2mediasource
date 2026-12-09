@@ -215,6 +215,24 @@ $modx->setOption('upload_maxsize', 4);
 $s = $fresh();
 $ok($s->uploadObjectsToContainer('/', [$upload('big.txt', 'too big')]) === false && $fake->count('PUT') === 0, 'upload_maxsize enforced');
 $modx->setOption('upload_maxsize', 1048576);
+$limitedSource = static function () use ($modx, $s, $fake): R2MediaSource {
+    $l = $modx->newObject(R2MediaSource::class);
+    $l->fromArray($s->toArray('', true), '', true);
+    $l->setProperties(['upload_max_mb' => '0.00001'] + array_map(static fn ($p) => is_array($p) ? ($p['value'] ?? '') : $p, $s->getProperties()));
+    $l->setHttpHandler($fake);
+    $l->initialize();
+
+    return $l;
+};
+$fake->reset();
+$limited = $limitedSource();
+$ok($limited->uploadObjectsToContainer('/', [$upload('eleven.txt', 'eleven char')]) === false && $fake->count('PUT') === 0 && str_contains($errors($limited), '10'), 'upload_max_mb below upload_maxsize: enforced (10 bytes)' . $errors($limited));
+$limited = $limitedSource();
+$ok($limited->uploadObjectsToContainer('/', [$upload('ten.txt', 'ten chars!')]) === true, 'upload_max_mb: a file at the limit is accepted' . $errors($limited));
+$modx->setOption('upload_maxsize', 4);
+$limited = $limitedSource();
+$ok($limited->uploadObjectsToContainer('/', [$upload('nine.txt', 'nine char')]) === true, 'upload_max_mb above upload_maxsize: it replaces the site setting for this source' . $errors($limited));
+$modx->setOption('upload_maxsize', 1048576);
 
 $s = $fresh();
 $ok($s->uploadObjectsToContainer('../escape', [$upload('x.txt', 'x')]) === false && $fake->requests === [], 'upload outside the source refused');

@@ -1,5 +1,17 @@
 Changelog for R2MediaSource
 
+R2MediaSource 1.2.0-pl
+====================================
+- upload_max_mb: a per-source upload size limit in MB (decimals allowed).
+  Empty keeps the upload_maxsize system setting. Set, it replaces that
+  setting for the source, lower or higher, for manager uploads, direct
+  uploads (signedUploadUrl size, verify) and the PHP API's write() and
+  upload(), which had no limit before and still have none without it.
+  Manager uploads stay capped by upload_maxsize, which core's upload
+  dialog checks in the browser
+- Tested: clean install, reinstall, upgrade from 1.1.0-pl and uninstall
+  through Package Management; the limit against the test double
+
 R2MediaSource 1.1.0-pl
 ====================================
 - Private buckets (bucket_access = private): the manager browses,

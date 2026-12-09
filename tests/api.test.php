@@ -358,6 +358,35 @@ $ok($reason(static fn () => $files->verify('direct/x.php')) === R2Exception::NOT
 $setSource($publicId, ['listing_cache_ttl' => 0]);
 $files = R2::source($modx, $publicId);
 
+// --- Per-source upload limit (upload_max_mb) -------------------------------------
+$ok($files->write('limit/free.txt', str_repeat('x', 2000)) === null, 'without upload_max_mb, write() has no size limit (as in 1.1)');
+$setSource($publicId, ['upload_max_mb' => '0.001']);              // 1049 bytes
+$lim = R2::source($modx, $publicId);
+$fake->reset();
+$stream = fopen('php://temp', 'w+b');
+fwrite($stream, str_repeat('s', 2000));
+rewind($stream);
+$local = tempnam(sys_get_temp_dir(), 'r2lim');
+$tmpFiles[] = $local;
+file_put_contents($local, str_repeat('u', 2000));
+$ok($reason(static fn () => $lim->write('limit/a.txt', str_repeat('x', 1050))) === R2Exception::TOO_LARGE
+    && $reason(static fn () => $lim->write('limit/b.txt', $stream)) === R2Exception::TOO_LARGE
+    && $reason(static fn () => $lim->upload($local, 'limit/c.txt')) === R2Exception::TOO_LARGE
+    && $fake->count('PUT') === 0, 'upload_max_mb set: write() (string, stream) and upload() over it refused before any request');
+$lim->write('limit/d.txt', str_repeat('x', 1049));
+$ok($fake->object('site/limit/d.txt') !== null, 'a file exactly at the limit is written');
+$ok($reason(static fn () => $lim->signedUploadUrl('limit/e.txt', size: 1050)) === R2Exception::TOO_LARGE && isset($lim->signedUploadUrl('limit/e.txt', size: 1049)['url']), 'signedUploadUrl(size:) checks it');
+$fake->put('site/limit/f.txt', str_repeat('f', 1050), 'text/plain');
+$ok($reason(static fn () => $lim->verify('limit/f.txt')) === R2Exception::TOO_LARGE && $fake->object('site/limit/f.txt') === null, 'verify() deletes a direct upload over it');
+$setSource($publicId, ['upload_max_mb' => '32']);               // site's upload_maxsize is 16 MB here
+$lim = R2::source($modx, $publicId);
+$fake->put('site/limit/big.zip', '', 'application/zip', 20 * 1024 * 1024);
+$ok(isset($lim->signedUploadUrl('limit/g.zip', size: 20 * 1024 * 1024)['url']) && $lim->verify('limit/big.zip') === true, 'upload_max_mb above upload_maxsize replaces it for this source: 20 MB accepted');
+$ok($reason(static fn () => $files->signedUploadUrl('limit/g.zip', size: 20 * 1024 * 1024)) === R2Exception::TOO_LARGE, '(an object made before the change keeps the limit it had)');
+$setSource($publicId, ['upload_max_mb' => '']);
+$files = R2::source($modx, $publicId);
+$ok($reason(static fn () => $files->signedUploadUrl('limit/g.zip', size: 20 * 1024 * 1024)) === R2Exception::TOO_LARGE, 'emptied again: the site\'s upload_maxsize applies');
+
 // --- Private source -----------------------------------------------------------------
 $private = R2::source($modx, $privateId);
 $ok($private->isPrivate() && !$private->allowsSnippets(), 'private source: snippets not allowed by default');

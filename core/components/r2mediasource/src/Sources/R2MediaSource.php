@@ -1044,7 +1044,7 @@ class R2MediaSource extends modMediaSource
             return false;
         }
 
-        $maxFileSize = min((int)$this->xpdo->getOption('upload_maxsize', null, 1048576), R2Adapter::MAX_OBJECT_BYTES);
+        $maxFileSize = $this->maxUploadBytes();
         $uploaded = [];
         foreach ($objects as $key => $file) {
             $this->xpdo->invokeEvent('OnFileManagerBeforeUpload', [
@@ -1473,6 +1473,36 @@ class R2MediaSource extends modMediaSource
         ];
     }
 
+    /**
+     * The largest upload this source accepts, in bytes: its upload_max_mb if
+     * set (higher or lower than the site's), else the upload_maxsize system
+     * setting. Manager uploads are also capped by core's upload dialog, which
+     * checks upload_maxsize in the browser.
+     *
+     * @internal also used by R2MediaSource\Api
+     */
+    public function maxUploadBytes(): int
+    {
+        $own = $this->config?->uploadMaxBytes;
+        if ($own !== null) {
+            return $own;
+        }
+        $site = (int)$this->xpdo->getOption('upload_maxsize', null, 1048576);
+
+        return $site > 0 ? min($site, R2Adapter::MAX_OBJECT_BYTES) : R2Adapter::MAX_OBJECT_BYTES;
+    }
+
+    /**
+     * Whether upload_max_mb is set: the API's write() and upload() only check
+     * a size when it is (they had no limit before 1.2).
+     *
+     * @internal
+     */
+    public function hasOwnUploadLimit(): bool
+    {
+        return $this->config?->uploadMaxBytes !== null;
+    }
+
     private function r2(): R2Adapter
     {
         return $this->adapter;
@@ -1624,6 +1654,7 @@ class R2MediaSource extends modMediaSource
             'private_thumb_max_mb' => $own('private_thumb_max_mb', 'numberfield', SourceConfig::DEFAULT_PRIVATE_THUMB_MAX_MB),
             'snippet_access' => $own('snippet_access', 'combo-boolean', false),
             'listing_cache_ttl' => $own('listing_cache_ttl', 'numberfield', SourceConfig::DEFAULT_LISTING_CACHE_TTL),
+            'upload_max_mb' => $own('upload_max_mb', 'textfield', ''),
             'multipart_threshold' => $own('multipart_threshold', 'numberfield', SourceConfig::DEFAULT_MULTIPART_THRESHOLD_MB),
             'max_rename_objects' => $own('max_rename_objects', 'numberfield', SourceConfig::DEFAULT_MAX_RENAME_OBJECTS),
             'attachment_extensions' => $own('attachment_extensions', 'textfield', SourceConfig::DEFAULT_ATTACHMENT_EXTENSIONS),

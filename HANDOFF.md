@@ -14,13 +14,14 @@
 | 7 | Private buckets (manager-only, presigned URLs) | committed `138112e`; private live test not yet run |
 | 8 | PHP API and snippets | committed ("Milestone 8"), tested on the fake, package and public source 81 |
 | 9 | Direct uploads (presigned PUT and multipart) in the API | committed ("Milestone 9"), released in `v1.1.0-pl`; design `design/M9.md` |
+| – | Per-source upload limit `upload_max_mb` | committed, released in `v1.2.0-pl` (2026-12-09) |
 
 ## Environment
 
 - **The DDEV database is intact.** If it looks empty, run `ddev describe`
   and start DDEV before assuming data loss (DDEV being stopped was the cause
   once before).
-- **Last full results (2026-12-08):** 46/46/82/140/97 checks
+- **Last full results (2026-12-09):** 50/46/82/143/105 checks
   (config/manager/browse/write/api), all passing; package test passing in
   both scenarios (1.1.0-pl); `live.test.php 81 r2ms-test
   --write` passing, including a 12 MiB multipart upload and a resized
@@ -38,15 +39,27 @@
    public_url, its own token). Then run `live.test.php <id> --write`. M7
    and M8 were committed and pushed before this test at David's request
    (2026-12-07); fix anything it finds in a follow-up commit.
-2. **1.1.0-pl is released** (2026-12-08, GitHub release `v1.1.0-pl`)
-   before the private live run, at David's request. If that run finds
-   anything, fix it in a 1.1.1-pl.
+2. **1.1.0-pl and 1.2.0-pl are released** (GitHub releases) before the
+   private live run, at David's request. If that run finds anything, fix
+   it in a 1.2.1-pl.
 3. **Temporary manager user `tempuser`** (id 3), created for David to set
    up the private source: delete it when he says he's done.
-4. **MODX extras repository:** David submits the 1.0.0-pl zip (and 1.1.0-pl).
+4. **MODX extras repository:** David submits the 1.0.0-pl zip (and 1.1.0-pl, 1.2.0-pl).
 5. **Moves between two real buckets** (T-044): the second bucket can serve
    here too.
 6. **Copies over 5 GiB** are tested against the fake only.
+
+## Per-source upload limit (2026-12-09)
+
+- `upload_max_mb` (textfield, MB with decimals, empty = site setting)
+  replaces `upload_maxsize` for the source; computed only in
+  `R2MediaSource::maxUploadBytes()`. Used by manager uploads, the API's
+  direct uploads, and `write()`/`upload()` when set.
+- Found: core's `MultiUploadDialog` rejects files over `MODx.config.upload_maxsize`
+  in the browser, so manager uploads can't go above the site setting.
+- Test gotcha: a source object keeps its errors for the whole request, so
+  `uploadObjectsToContainer()` returns false after an earlier failure on
+  the same object. write.test builds a fresh source for each upload.
 
 ## Milestone 9 (2026-12-08)
 
@@ -81,8 +94,8 @@
   them on uninstall, so the uninstall resolver removes them, and the
   category if nothing else is in it.
 - `api.test.php` runs in the `web` context (where snippets run).
-- `_packages/r2mediasource-1.0.0-pl.transport.zip` is the "previous" for the
-  upgrade test.
+- `tests/package.test.php` upgrades from the previous release's zip in
+  `_packages/` (now 1.1.0-pl).
 
 ## Milestone 7 (2026-12-07)
 

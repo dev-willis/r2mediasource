@@ -1,7 +1,7 @@
 --------------------
 R2MediaSource
 --------------------
-Version: 1.1.0-pl
+Version: 1.2.0-pl
 Requires: MODX 3.0+, PHP 8.1+ (sodium, fileinfo, mbstring, curl)
 
 Adds Cloudflare R2 as a media source type: public buckets served from a
@@ -43,6 +43,13 @@ Properties
   private_thumb_max_mb  Private buckets: largest image (MB) shown as a
                       thumbnail; bigger ones show an icon. Default 2.
   listing_cache_ttl   Seconds to cache folder listings, 0-3600. Default 60.
+  upload_max_mb       Largest upload in MB for this source, decimals
+                      allowed (0.5 = 512 KB). Empty (default): the
+                      upload_maxsize system setting. It replaces that
+                      setting for this source, higher or lower. Manager
+                      uploads can still not exceed upload_maxsize (the
+                      upload dialog checks it in the browser), so a higher
+                      value only helps PHP API and direct uploads.
   multipart_threshold Upload size in MB above which uploads go in parts.
                       Default 50, minimum 5.
   max_rename_objects  Largest folder that can be renamed, moved or deleted.
@@ -131,7 +138,8 @@ Direct uploads
   With the PHP API, your code can let a browser upload straight to R2
   (signedUploadUrl(), or startUpload()/signedPartUrl()/completeUpload() for
   big files). Your code decides who may upload. Call verify() after each
-  upload: it runs the image check, enforces upload_maxsize and refreshes
+  upload: it runs the image check, enforces the upload limit
+  (upload_max_mb, else upload_maxsize) and refreshes
   listings.
 
   Browsers need a CORS rule on the bucket (Cloudflare dashboard: R2 > the
@@ -220,8 +228,10 @@ Content check
 
 Limits
   - Folders show at most 5000 entries.
-  - Uploads are limited by the upload_maxsize system setting (and R2's
-    object size limit of about 5 TB).
+  - Uploads are limited by the source's upload_max_mb, else the
+    upload_maxsize system setting (and R2's object size limit of about
+    5 TB). The PHP API's write() and upload() are limited only when
+    upload_max_mb is set.
   - Files written to the bucket by other tools are not checked.
   - Files over 16 MB cannot be viewed or downloaded through the manager;
     open them from their public URL instead.
