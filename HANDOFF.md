@@ -27,10 +27,12 @@
   --write` passing, including a 12 MiB multipart upload and a resized
   thumbnail from Cloudflare Image Transformations.
 - **Remote:** public GitHub repo https://github.com/dev-willis/r2mediasource (public since 2026-12-07)
-- **Live test source:** media source 81 "r2 test" (bucket
-  `r2mediasource-test`, prefix `r2ms-test`, public URL
-  `https://media.ravenflight.media` with Image Transformations on, since
-  2026-12-06; token in the source's own properties).
+- **Live test source:** none at the moment. Media source 81 "r2 test" used
+  bucket `r2mediasource-test` (public URL `https://media.ravenflight.media`,
+  Image Transformations on); David deleted that bucket on 2026-12-09 and
+  media.ravenflight.media now belongs to ravengallery's Worker. Source 81
+  still exists but points at nothing. A new live public test needs a new
+  public bucket with its own custom domain (not media.ravenflight.media).
 
 ## Open items, in order
 
